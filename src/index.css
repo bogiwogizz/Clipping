@@ -1,0 +1,288 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #141413;
+    background-color: #FAF9F7;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  a[href],
+  select,
+  summary {
+    cursor: pointer;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #EA580C;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for studio panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D8D4CC;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B8B2A6;
+}
+
+/* Caption word-level & chunk-level animation presets */
+@keyframes cutline-bouncy-pop {
+  0% {
+    transform: scale(0.74) translateY(3px);
+    opacity: 0.72;
+  }
+  52% {
+    transform: scale(1.16) translateY(-2px);
+    opacity: 1;
+  }
+  78% {
+    transform: scale(0.96) translateY(0);
+  }
+  100% {
+    transform: scale(1.03) translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes cutline-typewriter {
+  0% {
+    clip-path: inset(0 100% 0 0);
+    opacity: 0.9;
+  }
+  100% {
+    clip-path: inset(0 0 0 0);
+    opacity: 1;
+  }
+}
+
+@keyframes cutline-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+@keyframes cutline-word-glow {
+  0% {
+    filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.45)) drop-shadow(0 0 6px rgba(234, 88, 12, 0.35));
+    transform: scale(0.98);
+  }
+  45% {
+    filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.92)) drop-shadow(0 0 20px rgba(234, 88, 12, 0.85));
+    transform: scale(1.07);
+  }
+  100% {
+    filter: drop-shadow(0 0 7px rgba(255, 255, 255, 0.75)) drop-shadow(0 0 14px rgba(234, 88, 12, 0.65));
+    transform: scale(1.03);
+  }
+}
+
+@keyframes cutline-slide-up {
+  0% {
+    transform: translateY(13px);
+    opacity: 0;
+  }
+  65% {
+    transform: translateY(-2px);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes cutline-chunk-slide-up {
+  0% {
+    transform: translateY(8px);
+    opacity: 0.75;
+  }
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes cutline-karaoke-sweep {
+  0% {
+    transform: translateY(4px) scale(0.95);
+    opacity: 0.82;
+  }
+  55% {
+    transform: translateY(-3px) scale(1.07);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-1px) scale(1.03);
+    opacity: 1;
+  }
+}
+
+@keyframes cutline-punch-zoom {
+  0% {
+    transform: scale(1.42) rotate(-2.5deg);
+    opacity: 0.5;
+  }
+  55% {
+    transform: scale(0.95) rotate(0.6deg);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.04) rotate(0deg);
+    opacity: 1;
+  }
+}
+
+@keyframes cutline-blur-reveal {
+  0% {
+    filter: blur(6px);
+    transform: scale(1.06);
+    opacity: 0.25;
+  }
+  100% {
+    filter: blur(0px);
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.cutline-anim-bouncy-pop {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: cutline-bouncy-pop 340ms cubic-bezier(0.22, 1.28, 0.36, 1) forwards;
+}
+
+.cutline-anim-typewriter {
+  position: relative;
+  display: inline-block;
+  will-change: clip-path, opacity;
+  animation: cutline-typewriter 260ms steps(12, end) forwards;
+}
+
+.cutline-anim-typewriter::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 0.88em;
+  margin-left: 2px;
+  vertical-align: -0.08em;
+  background-color: currentColor;
+  animation: cutline-caret-blink 560ms step-end infinite;
+}
+
+.cutline-anim-word-glow {
+  display: inline-block;
+  will-change: filter, transform;
+  animation: cutline-word-glow 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.cutline-anim-slide-up {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: cutline-slide-up 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.cutline-anim-chunk-slide-up {
+  animation: cutline-chunk-slide-up 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.cutline-anim-karaoke-sweep {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: cutline-karaoke-sweep 320ms cubic-bezier(0.2, 0.9, 0.3, 1) forwards;
+}
+
+.cutline-anim-punch-zoom {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: cutline-punch-zoom 280ms cubic-bezier(0.18, 0.95, 0.32, 1.15) forwards;
+}
+
+.cutline-anim-blur-reveal {
+  display: inline-block;
+  will-change: filter, transform, opacity;
+  animation: cutline-blur-reveal 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Looping subtle micro-demos for selected or hovered animation preset cards */
+.group:hover .cutline-demo-bouncy-pop,
+[data-anim-selected="true"] .cutline-demo-bouncy-pop {
+  display: inline-block;
+  animation: cutline-bouncy-pop 1.15s cubic-bezier(0.22, 1.28, 0.36, 1) infinite;
+}
+
+.group:hover .cutline-demo-typewriter,
+[data-anim-selected="true"] .cutline-demo-typewriter {
+  display: inline-block;
+  animation: cutline-typewriter 1.25s steps(8, end) infinite;
+}
+
+.group:hover .cutline-demo-word-glow,
+[data-anim-selected="true"] .cutline-demo-word-glow {
+  display: inline-block;
+  animation: cutline-word-glow 1.35s ease-in-out infinite alternate;
+}
+
+.group:hover .cutline-demo-slide-up,
+[data-anim-selected="true"] .cutline-demo-slide-up {
+  display: inline-block;
+  animation: cutline-slide-up 1.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.group:hover .cutline-demo-karaoke-sweep,
+[data-anim-selected="true"] .cutline-demo-karaoke-sweep {
+  display: inline-block;
+  animation: cutline-karaoke-sweep 1.2s ease-out infinite;
+}
+
+.group:hover .cutline-demo-punch-zoom,
+[data-anim-selected="true"] .cutline-demo-punch-zoom {
+  display: inline-block;
+  animation: cutline-punch-zoom 1.15s cubic-bezier(0.18, 0.95, 0.32, 1.15) infinite;
+}
+
+.group:hover .cutline-demo-blur-reveal,
+[data-anim-selected="true"] .cutline-demo-blur-reveal {
+  display: inline-block;
+  animation: cutline-blur-reveal 1.3s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

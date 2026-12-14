@@ -1,0 +1,8 @@
+{
+  "name": "Cutline — AI Video Clipping & Publishing Studio",
+  "description": "Turn long-form videos into captioned, ready-to-post vertical highlights with AI scene detection, word-synced subtitles, bulk upload, and multi-platform scheduling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
