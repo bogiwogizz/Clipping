@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Copy,
+  Cpu,
   Crop,
   Download,
   ExternalLink,
@@ -32,6 +33,7 @@ import {
 } from 'lucide-react';
 import type {
   AspectRatioMode,
+  CaptionEngineId,
   CaptionStyleId,
   ColorGrade,
   CropRect,
@@ -44,6 +46,7 @@ import type {
   SourceProject,
   SubtitleWord,
   TextOverlay,
+  WhisperModelSize,
 } from '../types';
 import {
   clampTrimRange,
@@ -79,6 +82,8 @@ import {
   evictCachedAudioBuffer,
   extractAudioFromObjectUrl,
   extractAudioTrackBase64,
+  extractMonoPcmFromBlob,
+  extractMonoPcmFromObjectUrl,
   extractSpeechEnvelopeFromObjectUrl,
 } from '../utils/audioExtractor';
 import { extractVideoKeyframes } from '../utils/videoFrameExtractor';
@@ -90,6 +95,20 @@ import {
   generateAutoCaptionsWithAI,
   generateSocialCopyWithAI,
 } from '../services/aiClient';
+import {
+  cancelBrowserWhisperTranscription,
+  transcribePcmWithBrowserWhisper,
+  type BrowserWhisperProgress,
+} from '../services/browserWhisperClient';
+import {
+  CAPTION_PREF_SYNC_EVENT,
+  formatWhisperModelLabel,
+  loadPreferredCaptionEngine,
+  loadPreferredWhisperModel,
+  savePreferredCaptionEngine,
+  savePreferredWhisperModel,
+} from '../utils/whisperCaptions';
+import { CaptionEngineSelector, WhisperProgressBar } from './CaptionEngineSelector';
 import { PremiereTimeline } from './PremiereTimeline';
 import { WordSyncTimeline } from './WordSyncTimeline';
 import { SoundEffectsPanel } from './SoundEffectsPanel';
@@ -182,6 +201,42 @@ export function StudioView({
   const [captionStage, setCaptionStage] = useState<string | null>(null);
   const [autoCaptionStatus, setAutoCaptionStatus] = useState<string | null>(null);
   const [autoCaptionError, setAutoCaptionError] = useState<string | null>(null);
+  const [captionEngine, setCaptionEngine] = useState<CaptionEngineId>(() =>
+    loadPreferredCaptionEngine()
+  );
+  const [whisperModelSize, setWhisperModelSize] = useState<WhisperModelSize>(() =>
+    loadPreferredWhisperModel()
+  );
+  const [whisperProgress, setWhisperProgress] = useState<BrowserWhisperProgress | null>(null);
+  const whisperAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const syncPrefs = () => {
+      setCaptionEngine(loadPreferredCaptionEngine());
+      setWhisperModelSize(loadPreferredWhisperModel());
+    };
+    window.addEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
+    return () => window.removeEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
+  }, []);
+
+  const handleChangeCaptionEngine = (nextEngine: CaptionEngineId) => {
+    setCaptionEngine(nextEngine);
+    savePreferredCaptionEngine(nextEngine);
+    setAutoCaptionError(null);
+  };
+
+  const handleChangeWhisperModel = (nextModel: WhisperModelSize) => {
+    setWhisperModelSize(nextModel);
+    savePreferredWhisperModel(nextModel);
+  };
+
+  const handleCancelWhisper = () => {
+    whisperAbortRef.current?.abort();
+    cancelBrowserWhisperTranscription();
+    setWhisperProgress(null);
+    setIsAutoCaptioning(false);
+    setCaptionStage(null);
+  };
 
   // Premiere Pro NLE editing state
   const [activeTool, setActiveTool] = useState<NleTool>('select');
@@ -254,6 +309,9 @@ export function StudioView({
     setCaptionStage(null);
     setAutoCaptionStatus(null);
     setAutoCaptionError(null);
+    setWhisperProgress(null);
+    whisperAbortRef.current?.abort();
+    whisperAbortRef.current = null;
     setSelectedSegmentId(null);
     setUndoStack([]);
     setRedoStack([]);
@@ -1165,12 +1223,15 @@ export function StudioView({
   const handleRunAutoCaptions = async (options?: {
     targetLanguage?: string;
     uploadedFile?: File;
+    engineOverride?: CaptionEngineId;
   }) => {
     const lang = options?.targetLanguage || activeClip.captionLanguage || 'English';
     const uploadedFile = options?.uploadedFile;
+    const effectiveEngine = options?.engineOverride ?? captionEngine;
     setIsAutoCaptioning(true);
     setAutoCaptionError(null);
     setAutoCaptionStatus(null);
+    setWhisperProgress(null);
     let stageTimer: number | null = null;
     let attachedVideoUrl: string | undefined;
 
@@ -1184,6 +1245,118 @@ export function StudioView({
       let effectiveDurationSec = activeClip.durationSec;
       let effectiveSourceStartSec = activeClip.sourceStartSec;
       let effectiveSourceEndSec = activeClip.sourceEndSec;
+
+      if (effectiveEngine === 'whisper-local') {
+        if (!uploadedFile && !activeClip.videoObjectUrl) {
+          throw new Error(
+            'Browser Whisper needs a local video or audio file. Click "Upload video/audio to transcribe" below for $0 local captions, or switch to Gemini AI.'
+          );
+        }
+
+        const modelLabel = formatWhisperModelLabel(whisperModelSize);
+        let pcm16k: Float32Array;
+
+        if (uploadedFile) {
+          const isVideo = uploadedFile.type.startsWith('video/');
+          if (isVideo) {
+            setCaptionStage('1/3 Preparing uploaded video...');
+            attachedVideoUrl = URL.createObjectURL(uploadedFile);
+            const scanned = await extractVideoKeyframes(uploadedFile, 2);
+            attachedThumbUrl = scanned.thumbnailUrl || undefined;
+          }
+          setCaptionStage(`2/3 Decoding local audio for ${modelLabel}...`);
+          const pcmTrack = await extractMonoPcmFromBlob(uploadedFile, {
+            maxDurationSec: 180,
+          });
+          if (!pcmTrack) {
+            throw new Error(
+              'Could not decode an audio track from that file. Try an MP4, WebM, MOV, MP3, or WAV recording.'
+            );
+          }
+          pcm16k = pcmTrack.pcm16k;
+          effectiveDurationSec = Math.max(2, pcmTrack.durationSec);
+          effectiveSourceStartSec = 0;
+          effectiveSourceEndSec = effectiveDurationSec;
+        } else {
+          setCaptionStage(`1/2 Extracting clip audio slice for ${modelLabel}...`);
+          const pcmTrack = await extractMonoPcmFromObjectUrl(activeClip.videoObjectUrl!, {
+            startSec: activeClip.sourceStartSec,
+            endSec: activeClip.sourceEndSec,
+            maxDurationSec: 180,
+          });
+          if (!pcmTrack) {
+            throw new Error(
+              'Could not decode audio from this clip. Try re-uploading the video or audio file below.'
+            );
+          }
+          pcm16k = pcmTrack.pcm16k;
+          effectiveDurationSec = Math.max(2, pcmTrack.durationSec);
+          effectiveSourceStartSec = pcmTrack.slicedStartSec;
+          effectiveSourceEndSec = pcmTrack.slicedEndSec;
+        }
+
+        const abortCtrl = new AbortController();
+        whisperAbortRef.current = abortCtrl;
+        setCaptionStage(`Running ${modelLabel} locally in browser...`);
+
+        const localResult = await transcribePcmWithBrowserWhisper({
+          pcm16k,
+          durationSec: effectiveDurationSec,
+          modelSize: whisperModelSize,
+          language: lang,
+          idPrefix: `${activeClip.id}-wh-${Date.now()}`,
+          signal: abortCtrl.signal,
+          onProgress: (prog) => setWhisperProgress(prog),
+        });
+
+        onUpdateClip(activeClip.id, (clip) => ({
+          ...clip,
+          words: localResult.words,
+          autoCaptionsEnabled: true,
+          captionLanguage: lang,
+          captionSource: 'whisper-local',
+          whisperModelUsed: localResult.modelSize,
+          captionSyncOffsetSec: 0,
+          ...(clip.autoSfxEnabled !== false
+            ? {
+                soundEffects: buildAutomatedSoundEffects(
+                  localResult.words,
+                  attachedVideoUrl ? effectiveDurationSec : clip.durationSec,
+                  {
+                    intensity: clip.editIntensity,
+                    enabled: true,
+                  }
+                ),
+              }
+            : {}),
+          ...(attachedVideoUrl
+            ? {
+                videoObjectUrl: attachedVideoUrl,
+                sourceStartSec: 0,
+                sourceEndSec: effectiveDurationSec,
+                durationSec: effectiveDurationSec,
+                segments: [
+                  {
+                    id: `${clip.id}-seg-1`,
+                    label: 'Segment 1',
+                    startSec: 0,
+                    endSec: effectiveDurationSec,
+                    enabled: true,
+                  },
+                ],
+              }
+            : {}),
+          ...(attachedThumbUrl ? { thumbnailUrl: attachedThumbUrl } : {}),
+        }));
+        seekToTime(localResult.words[0]?.start ? localResult.words[0].start + 0.05 : 0.25);
+
+        setAutoCaptionStatus(
+          `${formatWhisperModelLabel(localResult.modelSize)} (${
+            localResult.backend === 'webgpu' ? 'WebGPU' : 'WASM'
+          }) · ${localResult.words.length} timed words in ${lang}.`
+        );
+        return;
+      }
 
       if (uploadedFile) {
         const isVideo = uploadedFile.type.startsWith('video/');
@@ -1274,6 +1447,7 @@ export function StudioView({
         autoCaptionsEnabled: true,
         captionLanguage: result.language,
         captionSource: result.captionSource,
+        whisperModelUsed: undefined,
         captionSyncOffsetSec: 0,
         ...(clip.autoSfxEnabled !== false
           ? {
@@ -1326,11 +1500,17 @@ export function StudioView({
         evictCachedAudioBuffer(attachedVideoUrl);
         URL.revokeObjectURL(attachedVideoUrl);
       }
-      setAutoCaptionError(
-        err instanceof Error ? err.message : 'Unable to auto-generate captions right now.'
-      );
+      if (err instanceof Error && err.name === 'AbortError') {
+        setAutoCaptionStatus('Local Whisper transcription cancelled.');
+      } else {
+        setAutoCaptionError(
+          err instanceof Error ? err.message : 'Unable to auto-generate captions right now.'
+        );
+      }
     } finally {
       if (stageTimer) window.clearTimeout(stageTimer);
+      whisperAbortRef.current = null;
+      setWhisperProgress(null);
       setIsAutoCaptioning(false);
       setCaptionStage(null);
     }
@@ -2259,13 +2439,15 @@ export function StudioView({
 
           {inspectorTab === 'captions' && (
             <>
-              {/* Auto Captions Control & AI Scan + Listen Pipeline */}
+              {/* Auto Captions Control & Browser Whisper / Gemini Pipeline */}
               <div className="space-y-3 rounded-xl border border-[#E6E3DD] bg-[#FAF9F7] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-xs font-semibold text-[#141413]">Auto captions</h3>
                     <p className="text-[11px] text-[#6B6862]">
-                      Scan video, listen to audio &amp; sync words
+                      {captionEngine === 'whisper-local'
+                        ? 'Free local Whisper word-level transcription'
+                        : 'Scan video, listen to audio & sync words'}
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -2287,6 +2469,16 @@ export function StudioView({
                   </label>
                 </div>
 
+                <CaptionEngineSelector
+                  engine={captionEngine}
+                  modelSize={whisperModelSize}
+                  onChangeEngine={handleChangeCaptionEngine}
+                  onChangeModelSize={handleChangeWhisperModel}
+                  disabled={isAutoCaptioning}
+                  compact
+                  testIdPrefix="studio"
+                />
+
                 <div className="flex items-center gap-2">
                   <select
                     aria-label="Auto caption language"
@@ -2297,7 +2489,7 @@ export function StudioView({
                         captionLanguage: e.target.value,
                       }))
                     }
-                    className="w-[108px] shrink-0 rounded-lg border border-[#E6E3DD] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141413] focus:border-[#141413] focus:outline-none"
+                    className="w-[104px] shrink-0 rounded-lg border border-[#E6E3DD] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141413] focus:border-[#141413] focus:outline-none"
                   >
                     <option value="English">English</option>
                     <option value="Spanish">Spanish</option>
@@ -2311,13 +2503,21 @@ export function StudioView({
                   <button
                     type="button"
                     disabled={isAutoCaptioning}
+                    data-testid="studio-run-auto-captions"
                     onClick={() => handleRunAutoCaptions()}
                     className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#141413] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2B2A28] disabled:opacity-60 transition-colors whitespace-nowrap"
                   >
                     {isAutoCaptioning ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        <span>Listening...</span>
+                        <span>
+                          {captionEngine === 'whisper-local' ? 'Transcribing...' : 'Listening...'}
+                        </span>
+                      </>
+                    ) : captionEngine === 'whisper-local' ? (
+                      <>
+                        <Cpu className="h-3.5 w-3.5 text-[#FB923C]" aria-hidden="true" />
+                        <span>Transcribe locally</span>
                       </>
                     ) : (
                       <>
@@ -2327,6 +2527,34 @@ export function StudioView({
                     )}
                   </button>
                 </div>
+
+                {captionEngine === 'whisper-local' && !activeClip.videoObjectUrl && (
+                  <div className="rounded-lg border border-[#E6E3DD] bg-white px-2.5 py-2 text-[11px] text-[#6B6862] space-y-1.5">
+                    <p>
+                      <strong className="font-medium text-[#B45309]">Local audio needed:</strong>{' '}
+                      Upload a video or audio file below to run Browser Whisper for $0, or switch
+                      to Gemini AI for link-only clips.
+                    </p>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={isAutoCaptioning}
+                        onClick={() => mediaUploadRef.current?.click()}
+                        className="font-medium text-[#141413] hover:text-[#EA580C] underline-offset-2 hover:underline"
+                      >
+                        Upload file
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isAutoCaptioning}
+                        onClick={() => handleChangeCaptionEngine('gemini')}
+                        className="font-medium text-[#6B6862] hover:text-[#141413] underline-offset-2 hover:underline"
+                      >
+                        Switch to Gemini AI
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between gap-2 border-t border-[#EAE6DF] pt-2.5">
                   <input
@@ -2352,19 +2580,32 @@ export function StudioView({
                     <Upload className="h-3 w-3" aria-hidden="true" />
                     <span>Upload video/audio to transcribe</span>
                   </button>
+                  {activeClip.captionSource === 'whisper-local' && (
+                    <span className="text-[10px] font-medium text-[#166534] whitespace-nowrap">
+                      {formatWhisperModelLabel(activeClip.whisperModelUsed)} · Local
+                    </span>
+                  )}
                   {activeClip.captionSource === 'audio-transcribed' && (
-                    <span className="text-[10px] font-medium text-[#166534]">
+                    <span className="text-[10px] font-medium text-[#166534] whitespace-nowrap">
                       Audio heard
                     </span>
                   )}
                   {activeClip.captionSource === 'youtube-audio-scanned' && (
-                    <span className="text-[10px] font-medium text-[#166534]">
+                    <span className="text-[10px] font-medium text-[#166534] whitespace-nowrap">
                       YouTube audio
                     </span>
                   )}
                 </div>
 
-                {isAutoCaptioning && captionStage && (
+                {whisperProgress && (
+                  <WhisperProgressBar
+                    progress={whisperProgress}
+                    onCancel={handleCancelWhisper}
+                    compact
+                  />
+                )}
+
+                {isAutoCaptioning && captionStage && !whisperProgress && (
                   <p role="status" className="text-[11px] font-medium text-[#141413]">
                     {captionStage}
                   </p>

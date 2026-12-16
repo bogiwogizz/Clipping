@@ -18,6 +18,16 @@ export type FramingLayout = 'speaker-track' | 'split-screen' | 'center-crop';
 
 export type CaptionStyleId = string;
 
+export type CaptionEngineId = 'whisper-local' | 'gemini';
+
+export type WhisperModelSize = 'tiny' | 'base' | 'small';
+
+export type CaptionSource =
+  | 'audio-transcribed'
+  | 'youtube-audio-scanned'
+  | 'video-context'
+  | 'whisper-local';
+
 export type CaptionAnimationId =
   | 'none'
   | 'bouncy-pop'
@@ -164,7 +174,8 @@ export interface HighlightClip {
   captionSyncOffsetSec?: number; // -3.0 to +3.0 seconds fine sync nudge
   autoCaptionsEnabled?: boolean;
   captionLanguage?: string;
-  captionSource?: 'audio-transcribed' | 'youtube-audio-scanned' | 'video-context';
+  captionSource?: CaptionSource;
+  whisperModelUsed?: WhisperModelSize;
   editingPresetId?: EditingStylePreferenceId;
   showHookBanner: boolean;
   aspectRatio: AspectRatioMode;

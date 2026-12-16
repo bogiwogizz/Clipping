@@ -14,12 +14,15 @@ import {
 } from 'lucide-react';
 import type {
   AspectRatioMode,
+  CaptionEngineId,
+  CaptionSource,
   CaptionStyleId,
   EditIntensity,
   EditingStylePreferenceId,
   HighlightClip,
   SourceProject,
   SubtitleWord,
+  WhisperModelSize,
 } from '../types';
 import {
   analyzeVideoWithAI,
@@ -27,6 +30,11 @@ import {
   resolveYouTubeUrl,
   type ResolvedYouTubePreview,
 } from '../services/aiClient';
+import {
+  cancelBrowserWhisperTranscription,
+  transcribePcmWithBrowserWhisper,
+  type BrowserWhisperProgress,
+} from '../services/browserWhisperClient';
 import {
   detectSourcePlatform,
   extractYouTubeVideoId,
@@ -39,6 +47,8 @@ import {
   evictCachedAudioBuffer,
   extractAudioFromObjectUrl,
   extractAudioTrackBase64,
+  extractMonoPcmFromBlob,
+  extractMonoPcmFromObjectUrl,
 } from '../utils/audioExtractor';
 import { groupCaptionStylesByCategory } from '../utils/captionStyles';
 import {
@@ -58,11 +68,22 @@ import {
   type ValidatedManualTiming,
 } from '../utils/manualTimingEngine';
 import {
+  buildAutomatedSoundEffects,
   loadPreferredAutoSfxEnabled,
   savePreferredAutoSfxEnabled,
 } from '../utils/soundEffectsEngine';
+import {
+  CAPTION_PREF_SYNC_EVENT,
+  formatWhisperModelLabel,
+  loadPreferredCaptionEngine,
+  loadPreferredWhisperModel,
+  savePreferredCaptionEngine,
+  savePreferredWhisperModel,
+  sliceNormalizedWordsForClip,
+} from '../utils/whisperCaptions';
 import { STUDIO_IMAGES } from '../data/seedData';
 import { ManualTimingList } from './ManualTimingList';
+import { CaptionEngineSelector, WhisperProgressBar } from './CaptionEngineSelector';
 
 const CAPTION_STYLE_GROUPS = groupCaptionStylesByCategory();
 
@@ -119,6 +140,39 @@ export function CreateView({
     loadPreferredAutoSfxEnabled()
   );
   const [captionLanguage, setCaptionLanguage] = useState<string>('English');
+  const [captionEngine, setCaptionEngine] = useState<CaptionEngineId>(() =>
+    loadPreferredCaptionEngine()
+  );
+  const [whisperModelSize, setWhisperModelSize] = useState<WhisperModelSize>(() =>
+    loadPreferredWhisperModel()
+  );
+  const [whisperProgress, setWhisperProgress] = useState<BrowserWhisperProgress | null>(null);
+  const whisperAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const syncPrefs = () => {
+      setCaptionEngine(loadPreferredCaptionEngine());
+      setWhisperModelSize(loadPreferredWhisperModel());
+    };
+    window.addEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
+    return () => window.removeEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
+  }, []);
+
+  const handleChangeCaptionEngine = (nextEngine: CaptionEngineId) => {
+    setCaptionEngine(nextEngine);
+    savePreferredCaptionEngine(nextEngine);
+  };
+
+  const handleChangeWhisperModel = (nextModel: WhisperModelSize) => {
+    setWhisperModelSize(nextModel);
+    savePreferredWhisperModel(nextModel);
+  };
+
+  const handleCancelWhisper = () => {
+    whisperAbortRef.current?.abort();
+    cancelBrowserWhisperTranscription();
+    setWhisperProgress(null);
+  };
 
   const handleSelectEditingPreset = (presetId: EditingStylePreferenceId) => {
     const preset = getEditingStylePreset(presetId);
@@ -265,73 +319,124 @@ export function CreateView({
           string,
           {
             words: SubtitleWord[];
-            captionSource: 'audio-transcribed' | 'youtube-audio-scanned' | 'video-context';
+            captionSource: CaptionSource;
+            whisperModelUsed?: WhisperModelSize;
           }
         > = {};
 
         const canListen = Boolean(videoObjectUrl || resolvedYt?.youtubeVideoId);
         if (autoCaptionsEnabled && canListen) {
           setAnalysisStep(2);
-          let completed = 0;
-          setProgressStage(
-            `2/3 Listening & syncing captions (0/${preValidated.length} timing clips)...`
-          );
-          await mapWithConcurrency(preValidated, 3, async (item) => {
-            try {
-              let audioBase64: string | undefined;
-              let audioMimeType: string | undefined;
-              let speechEnvelope: number[] | undefined;
-              let envelopeFrameSec = 0.05;
-              if (videoObjectUrl) {
-                const slice = await extractAudioFromObjectUrl(videoObjectUrl, {
+          if (videoObjectUrl && captionEngine === 'whisper-local') {
+            const abortCtrl = new AbortController();
+            whisperAbortRef.current = abortCtrl;
+            let completed = 0;
+            const modelLabel = formatWhisperModelLabel(whisperModelSize);
+            setProgressStage(
+              `2/3 Transcribing locally with ${modelLabel} (0/${preValidated.length} clips)...`
+            );
+            for (const item of preValidated) {
+              if (abortCtrl.signal.aborted) {
+                throw new Error('Local Whisper transcription cancelled.');
+              }
+              try {
+                const pcmTrack = await extractMonoPcmFromObjectUrl(videoObjectUrl, {
                   startSec: item.startSec,
                   endSec: item.endSec,
-                  maxDurationSec: 90,
+                  maxDurationSec: 120,
                 });
-                if (slice) {
-                  audioBase64 = slice.audioBase64;
-                  audioMimeType = slice.audioMimeType;
-                  speechEnvelope = slice.speechEnvelope;
-                  envelopeFrameSec = slice.envelopeFrameSec;
+                if (pcmTrack) {
+                  const localResult = await transcribePcmWithBrowserWhisper({
+                    pcm16k: pcmTrack.pcm16k,
+                    durationSec: item.durationSec,
+                    modelSize: whisperModelSize,
+                    language: captionLanguage,
+                    idPrefix: `manual-${item.id}`,
+                    signal: abortCtrl.signal,
+                    onProgress: (prog) => setWhisperProgress(prog),
+                  });
+                  captionsByTimingId[item.id] = {
+                    words: localResult.words,
+                    captionSource: 'whisper-local',
+                    whisperModelUsed: localResult.modelSize,
+                  };
                 }
+              } catch (sliceErr: unknown) {
+                if (sliceErr instanceof Error && sliceErr.name === 'AbortError') {
+                  throw sliceErr;
+                }
+                // Keep manual clip ready for editing even if a slice has no spoken words
+              } finally {
+                completed += 1;
+                setProgressStage(
+                  `2/3 Transcribing locally with ${modelLabel} (${completed}/${preValidated.length} clips ready)...`
+                );
               }
-
-              if (audioBase64 || resolvedYt?.youtubeVideoId) {
-                const res = await generateAutoCaptionsWithAI({
-                  clipId: `manual-${item.id}`,
-                  clipTitle: item.title,
-                  sourceTitle: resolvedTitle,
-                  durationSec: item.durationSec,
-                  language: captionLanguage,
-                  youtubeVideoId: audioBase64 ? undefined : resolvedYt?.youtubeVideoId,
-                  sourceStartSec: item.startSec,
-                  sourceEndSec: item.endSec,
-                  audioBase64,
-                  audioMimeType,
-                });
-                const alignedWords =
-                  speechEnvelope && speechEnvelope.length >= 10
-                    ? autoAlignWordsToAudioEnvelope(
-                        res.words,
-                        speechEnvelope,
-                        item.durationSec,
-                        envelopeFrameSec
-                      ).words
-                    : res.words;
-                captionsByTimingId[item.id] = {
-                  words: alignedWords,
-                  captionSource: res.captionSource,
-                };
-              }
-            } catch {
-              // Keep manual clip ready for editing even if a slice has no spoken words
-            } finally {
-              completed += 1;
-              setProgressStage(
-                `2/3 Listening & syncing captions (${completed}/${preValidated.length} clips ready)...`
-              );
             }
-          });
+            setWhisperProgress(null);
+            whisperAbortRef.current = null;
+          } else {
+            let completed = 0;
+            setProgressStage(
+              `2/3 Listening & syncing captions (0/${preValidated.length} timing clips)...`
+            );
+            await mapWithConcurrency(preValidated, 3, async (item) => {
+              try {
+                let audioBase64: string | undefined;
+                let audioMimeType: string | undefined;
+                let speechEnvelope: number[] | undefined;
+                let envelopeFrameSec = 0.05;
+                if (videoObjectUrl) {
+                  const slice = await extractAudioFromObjectUrl(videoObjectUrl, {
+                    startSec: item.startSec,
+                    endSec: item.endSec,
+                    maxDurationSec: 90,
+                  });
+                  if (slice) {
+                    audioBase64 = slice.audioBase64;
+                    audioMimeType = slice.audioMimeType;
+                    speechEnvelope = slice.speechEnvelope;
+                    envelopeFrameSec = slice.envelopeFrameSec;
+                  }
+                }
+
+                if (audioBase64 || resolvedYt?.youtubeVideoId) {
+                  const res = await generateAutoCaptionsWithAI({
+                    clipId: `manual-${item.id}`,
+                    clipTitle: item.title,
+                    sourceTitle: resolvedTitle,
+                    durationSec: item.durationSec,
+                    language: captionLanguage,
+                    youtubeVideoId: audioBase64 ? undefined : resolvedYt?.youtubeVideoId,
+                    sourceStartSec: item.startSec,
+                    sourceEndSec: item.endSec,
+                    audioBase64,
+                    audioMimeType,
+                  });
+                  const alignedWords =
+                    speechEnvelope && speechEnvelope.length >= 10
+                      ? autoAlignWordsToAudioEnvelope(
+                          res.words,
+                          speechEnvelope,
+                          item.durationSec,
+                          envelopeFrameSec
+                        ).words
+                      : res.words;
+                  captionsByTimingId[item.id] = {
+                    words: alignedWords,
+                    captionSource: res.captionSource,
+                  };
+                }
+              } catch {
+                // Keep manual clip ready for editing even if a slice has no spoken words
+              } finally {
+                completed += 1;
+                setProgressStage(
+                  `2/3 Listening & syncing captions (${completed}/${preValidated.length} clips ready)...`
+                );
+              }
+            });
+          }
         }
 
         setAnalysisStep(3);
@@ -404,6 +509,8 @@ export function CreateView({
             : 'Unable to extract manual timing clips. Please check your timings and try again.'
         );
       } finally {
+        whisperAbortRef.current = null;
+        setWhisperProgress(null);
         setIsAnalyzing(false);
         setProgressStage('');
       }
@@ -434,6 +541,9 @@ export function CreateView({
       let thumbnailUrl: string | undefined = ytPreview?.thumbnailUrl;
       let resolvedDuration = fileDurationSec;
 
+      let whisperFullWords: SubtitleWord[] | null = null;
+      let whisperTranscriptText: string | undefined;
+
       if (selectedFile) {
         setAnalysisStep(1);
         setProgressStage('1/3 Scanning video frames for visual scene shifts...');
@@ -444,14 +554,40 @@ export function CreateView({
         thumbnailUrl = extracted.thumbnailUrl || undefined;
 
         setAnalysisStep(2);
-        setProgressStage('2/3 Listening to the video audio track for spoken words...');
-        const extractedAudio = await extractAudioTrackBase64(selectedFile, {
-          maxDurationSec: 120,
-        });
-        if (extractedAudio) {
-          audioBase64 = extractedAudio.audioBase64;
-          audioMimeType = extractedAudio.audioMimeType;
-          analyzedWindowSec = extractedAudio.durationSec;
+        if (autoCaptionsEnabled && captionEngine === 'whisper-local') {
+          const modelLabel = formatWhisperModelLabel(whisperModelSize);
+          setProgressStage(`2/3 Transcribing audio locally with ${modelLabel}...`);
+          const pcmTrack = await extractMonoPcmFromBlob(selectedFile, {
+            maxDurationSec: 180,
+          });
+          if (pcmTrack) {
+            analyzedWindowSec = pcmTrack.durationSec;
+            const abortCtrl = new AbortController();
+            whisperAbortRef.current = abortCtrl;
+            const localResult = await transcribePcmWithBrowserWhisper({
+              pcm16k: pcmTrack.pcm16k,
+              durationSec: pcmTrack.durationSec,
+              modelSize: whisperModelSize,
+              language: captionLanguage,
+              idPrefix: `wh-full-${Date.now()}`,
+              signal: abortCtrl.signal,
+              onProgress: (prog) => setWhisperProgress(prog),
+            });
+            whisperFullWords = localResult.words;
+            whisperTranscriptText = localResult.text;
+            setWhisperProgress(null);
+            whisperAbortRef.current = null;
+          }
+        } else {
+          setProgressStage('2/3 Listening to the video audio track for spoken words...');
+          const extractedAudio = await extractAudioTrackBase64(selectedFile, {
+            maxDurationSec: 120,
+          });
+          if (extractedAudio) {
+            audioBase64 = extractedAudio.audioBase64;
+            audioMimeType = extractedAudio.audioMimeType;
+            analyzedWindowSec = extractedAudio.durationSec;
+          }
         }
       }
 
@@ -459,9 +595,11 @@ export function CreateView({
       if (selectedFile) {
         setAnalysisStep(3);
         setProgressStage(
-          audioBase64
-            ? '3/3 Transcribing spoken words & generating word-synced captions...'
-            : '3/3 Generating highlights & word-synced captions...'
+          whisperFullWords
+            ? '3/3 Detecting viral highlights & syncing local Whisper captions...'
+            : audioBase64
+              ? '3/3 Transcribing spoken words & generating word-synced captions...'
+              : '3/3 Generating highlights & word-synced captions...'
         );
       } else {
         setAnalysisStep(1);
@@ -494,7 +632,7 @@ export function CreateView({
         thumbnailUrl,
         durationSec: resolvedDuration,
         analyzedWindowSec,
-        transcript: trimmedTranscript || undefined,
+        transcript: trimmedTranscript || whisperTranscriptText || undefined,
         clipCount,
         minDurationSec: 25,
         maxDurationSec: 55,
@@ -510,7 +648,30 @@ export function CreateView({
         audioMimeType,
       });
 
-      onProjectCreated(project, clips);
+      const finalClips = whisperFullWords
+        ? clips.map((clip) => {
+            const sliced = sliceNormalizedWordsForClip(
+              whisperFullWords!,
+              clip.sourceStartSec,
+              clip.sourceEndSec,
+              `${clip.id}-wh`
+            );
+            if (sliced.length === 0) return clip;
+            return {
+              ...clip,
+              words: sliced,
+              captionSource: 'whisper-local' as const,
+              whisperModelUsed: whisperModelSize,
+              captionSyncOffsetSec: 0,
+              soundEffects: buildAutomatedSoundEffects(sliced, clip.durationSec, {
+                intensity: clip.editIntensity,
+                enabled: clip.autoSfxEnabled !== false,
+              }),
+            };
+          })
+        : clips;
+
+      onProjectCreated(project, finalClips);
       setSourceUrl('');
       setSourceTitle('');
       setTranscript('');
@@ -526,6 +687,8 @@ export function CreateView({
       );
     } finally {
       if (stageTimer) window.clearTimeout(stageTimer);
+      whisperAbortRef.current = null;
+      setWhisperProgress(null);
       setIsAnalyzing(false);
       setProgressStage('');
     }
@@ -979,7 +1142,7 @@ export function CreateView({
           </div>
 
           {/* Auto Captions & Auto Sound Effects Strip */}
-          <div className="rounded-lg border border-[#EFECE7] bg-[#FAF9F7] px-3.5 py-2.5 space-y-2.5">
+          <div className="rounded-lg border border-[#EFECE7] bg-[#FAF9F7] px-3.5 py-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <label className="inline-flex items-center gap-2.5 cursor-pointer">
                 <input
@@ -1023,6 +1186,45 @@ export function CreateView({
               </div>
             </div>
 
+            {autoCaptionsEnabled && (
+              <div className="border-t border-[#EAE6DE] pt-2.5 space-y-2">
+                <CaptionEngineSelector
+                  engine={captionEngine}
+                  modelSize={whisperModelSize}
+                  onChangeEngine={handleChangeCaptionEngine}
+                  onChangeModelSize={handleChangeWhisperModel}
+                  disabled={isAnalyzing}
+                  testIdPrefix="create"
+                />
+
+                {captionEngine === 'whisper-local' && !selectedFile && Boolean(sourceUrl.trim()) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E6E3DD] bg-white px-3 py-2 text-[11px] text-[#6B6862]">
+                    <span>
+                      <strong className="font-medium text-[#B45309]">Local audio note:</strong>{' '}
+                      Browser Whisper transcribes uploaded files locally ($0). Pasted links fall
+                      back to Gemini AI unless you upload the video/audio file.
+                    </span>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="font-medium text-[#141413] hover:text-[#EA580C] underline-offset-2 hover:underline whitespace-nowrap"
+                      >
+                        Upload video/audio
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeCaptionEngine('gemini')}
+                        className="font-medium text-[#6B6862] hover:text-[#141413] underline-offset-2 hover:underline whitespace-nowrap"
+                      >
+                        Switch to Gemini AI
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EAE6DE] pt-2">
               <label className="inline-flex items-center gap-2.5 cursor-pointer">
                 <input
@@ -1063,6 +1265,12 @@ export function CreateView({
                 <Loader2 className="h-4 w-4 animate-spin text-[#EA580C] shrink-0" aria-hidden="true" />
                 <span className="font-medium">{progressStage}</span>
               </div>
+              {whisperProgress && (
+                <WhisperProgressBar
+                  progress={whisperProgress}
+                  onCancel={handleCancelWhisper}
+                />
+              )}
               <div className="grid grid-cols-3 gap-2 text-[11px]">
                 {(
                   [

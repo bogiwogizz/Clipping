@@ -229,6 +229,115 @@ export async function extractAudioFromObjectUrl(
   }
 }
 
+export interface ExtractedMonoPcmTrack {
+  pcm16k: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+  slicedStartSec: number;
+  slicedEndSec: number;
+  speechEnvelope: number[];
+  envelopeFrameSec: number;
+}
+
+function sliceAudioBufferToMonoPcm(
+  audioBuffer: AudioBuffer,
+  options?: {
+    startSec?: number;
+    endSec?: number;
+    maxDurationSec?: number;
+    targetSampleRate?: number;
+  }
+): ExtractedMonoPcmTrack | null {
+  const maxDurationSec = options?.maxDurationSec ?? 180;
+  const targetSampleRate = options?.targetSampleRate ?? 16000;
+  const totalDuration = audioBuffer.duration;
+  if (!Number.isFinite(totalDuration) || totalDuration <= 0.1) {
+    return null;
+  }
+
+  const startSec = Math.max(0, Math.min(options?.startSec ?? 0, Math.max(0, totalDuration - 0.5)));
+  const rawEndSec =
+    options?.endSec !== undefined
+      ? Math.min(options.endSec, totalDuration)
+      : Math.min(totalDuration, startSec + maxDurationSec);
+  const endSec = Math.max(
+    startSec + 0.5,
+    Math.min(totalDuration, Math.min(rawEndSec, startSec + maxDurationSec))
+  );
+
+  const startSample = Math.floor(startSec * audioBuffer.sampleRate);
+  const endSample = Math.min(audioBuffer.length, Math.ceil(endSec * audioBuffer.sampleRate));
+  const length = Math.max(0, endSample - startSample);
+  if (length === 0) return null;
+
+  const mono = new Float32Array(length);
+  const channelCount = audioBuffer.numberOfChannels;
+  for (let ch = 0; ch < channelCount; ch += 1) {
+    const channelData = audioBuffer.getChannelData(ch);
+    for (let i = 0; i < length; i += 1) {
+      mono[i] += channelData[startSample + i] / channelCount;
+    }
+  }
+
+  const pcm16k = resampleMonoPcm(mono, audioBuffer.sampleRate, targetSampleRate);
+  const envelopeFrameSec = 0.05;
+  const speechEnvelope = computeAudioEnergyEnvelope(pcm16k, targetSampleRate, envelopeFrameSec);
+  return {
+    pcm16k,
+    sampleRate: targetSampleRate,
+    durationSec: Math.round((endSec - startSec) * 1000) / 1000,
+    slicedStartSec: Math.round(startSec * 1000) / 1000,
+    slicedEndSec: Math.round(endSec * 1000) / 1000,
+    speechEnvelope,
+    envelopeFrameSec,
+  };
+}
+
+/**
+ * Extracts raw 16kHz mono Float32Array PCM directly from an uploaded Blob/File
+ * for zero-overhead local Browser Whisper transcription.
+ */
+export async function extractMonoPcmFromBlob(
+  source: Blob | File,
+  options?: {
+    startSec?: number;
+    endSec?: number;
+    maxDurationSec?: number;
+  }
+): Promise<ExtractedMonoPcmTrack | null> {
+  const audioBuffer = await decodeBlobToAudioBuffer(source);
+  if (!audioBuffer) return null;
+  return sliceAudioBufferToMonoPcm(audioBuffer, options);
+}
+
+/**
+ * Extracts raw 16kHz mono Float32Array PCM from a cached or fetched video object URL
+ * for local Browser Whisper transcription without WAV/base64 overhead.
+ */
+export async function extractMonoPcmFromObjectUrl(
+  objectUrl: string,
+  options?: {
+    startSec?: number;
+    endSec?: number;
+    maxDurationSec?: number;
+  }
+): Promise<ExtractedMonoPcmTrack | null> {
+  try {
+    let audioBuffer = decodedAudioCache.get(objectUrl);
+    if (!audioBuffer) {
+      const res = await fetch(objectUrl);
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      audioBuffer = (await decodeBlobToAudioBuffer(blob)) ?? undefined;
+      if (!audioBuffer) return null;
+      decodedAudioCache.set(objectUrl, audioBuffer);
+    }
+    return sliceAudioBufferToMonoPcm(audioBuffer, options);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Extracts only the lightweight 20fps RMS speech energy envelope for a clip slice
  * from a cached or fetched video object URL so Studio can snap captions to real speech

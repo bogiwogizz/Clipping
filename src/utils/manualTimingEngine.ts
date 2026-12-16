@@ -1,10 +1,12 @@
 import type {
   AspectRatioMode,
+  CaptionSource,
   CaptionStyleId,
   EditIntensity,
   HighlightClip,
   SourceProject,
   SubtitleWord,
+  WhisperModelSize,
 } from '../types';
 import { STUDIO_IMAGES } from '../data/seedData';
 import { formatTimecode } from './clipEngine';
@@ -232,7 +234,8 @@ export interface BuildManualClipsParams {
     string,
     {
       words: SubtitleWord[];
-      captionSource: 'audio-transcribed' | 'youtube-audio-scanned' | 'video-context';
+      captionSource: CaptionSource;
+      whisperModelUsed?: WhisperModelSize;
     }
   >;
   thumbnailsByTimingId?: Record<string, string>;
@@ -289,6 +292,7 @@ export function buildManualClipsFromRanges(params: BuildManualClipsParams): High
       autoCaptionsEnabled: params.autoCaptionsEnabled,
       captionLanguage: params.captionLanguage,
       captionSource: captionData?.captionSource,
+      whisperModelUsed: captionData?.whisperModelUsed,
       showHookBanner: false,
       aspectRatio: params.aspectRatio,
       framingLayout: 'speaker-track',
