@@ -10,8 +10,8 @@ import {
   resolveCaptionRenderStyles,
 } from './captionStyles';
 
-test('caption style catalog contains all 97 presets and 40 unique fonts with zero duplicate IDs', () => {
-  assert.equal(CAPTION_STYLE_PRESETS.length, 97);
+test('caption style catalog contains all 98 presets and 40 unique fonts with zero duplicate IDs', () => {
+  assert.equal(CAPTION_STYLE_PRESETS.length, 98);
   assert.equal(CAPTION_FONT_OPTIONS.length, 40);
 
   const presetIds = new Set(CAPTION_STYLE_PRESETS.map((p) => p.id));
@@ -21,7 +21,7 @@ test('caption style catalog contains all 97 presets and 40 unique fonts with zer
   assert.equal(fontIds.size, CAPTION_FONT_OPTIONS.length);
 
   // Legacy & featured presets preserved
-  for (const presetId of ['viral-sprint', 'bold-pop', 'clean', 'podcast', 'editorial']) {
+  for (const presetId of ['viral-sprint', 'streamer-seam-pop', 'bold-pop', 'clean', 'podcast', 'editorial']) {
     assert.equal(getCaptionStylePreset(presetId).id, presetId);
   }
 

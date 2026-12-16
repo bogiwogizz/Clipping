@@ -328,6 +328,32 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
     }
   },
   {
+    "id": "streamer-seam-pop",
+    "label": "Streamer Seam Pop",
+    "description": "1-word seam pop · Alternating neon highlights",
+    "category": "Viral",
+    "sample": "CLUTCH!",
+    "activeIndex": 0,
+    "previewBg": "#09090B",
+    "base": {
+      "fontFamily": "Anton",
+      "fontWeight": 900,
+      "textTransform": "uppercase",
+      "letterSpacing": "0.02em",
+      "lineHeight": 0.96,
+      "color": "#FFFFFF",
+      "textShadow": "0 4px 10px rgba(0,0,0,0.96), 0 0 2px #000000",
+      "textStroke": "2.4px #000000"
+    },
+    "active": {
+      "fontFamily": "Anton",
+      "fontWeight": 900,
+      "color": "#FACC15",
+      "textShadow": "0 4px 12px rgba(0,0,0,0.98), 0 0 14px rgba(250,204,21,0.5)",
+      "scale": 1.16
+    }
+  },
+  {
     "id": "bold-pop",
     "label": "Bold Pop",
     "description": "High-impact word pop",

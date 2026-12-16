@@ -108,6 +108,28 @@ export interface CropRect {
   zoomToFill?: boolean; // when true, scales and pans the cropped area to fill the frame
 }
 
+export type SplitScreenLayout = 'top-facecam-bottom-gameplay';
+
+export type SplitScreenDividerStyle = 'none' | 'thin-dark' | 'glow';
+
+export interface NormalizedCropBox {
+  x: number; // 0 to 1
+  y: number; // 0 to 1
+  width: number; // 0.08 to 1
+  height: number; // 0.08 to 1
+}
+
+export interface SplitScreenConfig {
+  enabled: boolean;
+  layout: SplitScreenLayout;
+  splitRatio: number; // default 0.50, range 0.30 to 0.65
+  dividerStyle: SplitScreenDividerStyle; // default 'none'
+  facecamBox: NormalizedCropBox;
+  gameplayBox: NormalizedCropBox;
+  facecamZoom: number; // default 1.0, range 1.0 to 2.5
+  gameplayZoom: number; // default 1.0, range 1.0 to 2.5
+}
+
 export interface TextOverlay {
   id: string;
   text: string;
@@ -191,6 +213,7 @@ export interface HighlightClip {
   colorGrade?: ColorGrade;
   motion?: MotionTransform;
   crop?: CropRect;
+  splitScreen?: SplitScreenConfig;
   markers?: TimelineMarker[];
   textOverlays?: TextOverlay[];
   soundEffects?: SoundEffectCue[];

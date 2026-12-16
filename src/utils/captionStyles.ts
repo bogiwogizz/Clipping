@@ -151,6 +151,7 @@ export function resolveCaptionRenderStyles(
     color: preset.base.color ?? '#ffffff',
     textShadow: preset.base.textShadow,
     WebkitTextStroke: normalizeStroke(preset.base.textStroke),
+    ...(preset.base.textStroke ? { paintOrder: 'stroke fill' as const } : {}),
     fontSize: `${baseFontSizePx}px`,
   };
 

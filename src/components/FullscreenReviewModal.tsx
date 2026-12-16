@@ -36,6 +36,11 @@ import {
 } from '../utils/cropEngine';
 import { CropOverlay } from './CropOverlay';
 import { CaptionPreviewOverlay } from './CaptionPreviewOverlay';
+import { SplitScreenPreview } from './SplitScreenPreview';
+import {
+  isSplitScreenActive,
+  resolveClipSplitScreenConfig,
+} from '../utils/splitScreenEngine';
 
 interface FullscreenReviewModalProps {
   clip: HighlightClip;
@@ -107,6 +112,9 @@ export function FullscreenReviewModal({
   const scrubCleanupRef = useRef<(() => void) | null>(null);
   const ytHandshakeTimerRef = useRef<number | null>(null);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+
+  const splitActive = isSplitScreenActive(clip);
+  const splitConfig = resolveClipSplitScreenConfig(clip);
 
   const normalizedCrop = normalizeCropRect(clip.crop ?? DEFAULT_CROP_RECT);
   const cropRender = computeCropRender(normalizedCrop, { editing: isCropMode });
@@ -343,6 +351,50 @@ export function FullscreenReviewModal({
                 <EyeOff className="h-6 w-6 text-white/40 mb-2" aria-hidden="true" />
                 <span className="font-mono text-xs text-white/60">Video track V1 hidden</span>
               </div>
+            ) : splitActive ? (
+              <SplitScreenPreview
+                config={splitConfig}
+                aspectRatio={clip.aspectRatio}
+                videoObjectUrl={clip.videoObjectUrl}
+                youtubeVideoId={clip.youtubeVideoId}
+                thumbnailUrl={clip.thumbnailUrl}
+                title={clip.title}
+                isPlaying={isPlaying}
+                currentTime={currentTime}
+                sourceStartSec={clip.sourceStartSec}
+                sourceEndSec={clip.sourceEndSec}
+                playbackRate={playbackRate}
+                audioMuted={Boolean(clip.audioMuted)}
+                audioGainDb={clip.audioGainDb ?? 0}
+                flipHorizontal={motion.flipHorizontal}
+                ytPlayStartSec={ytPlayStartSec}
+                primaryVideoRef={videoRef}
+                primaryYtIframeRef={ytIframeRef}
+                onPrimaryYtLoad={() => {
+                  const sendHandshake = () => {
+                    const win = ytIframeRef.current?.contentWindow;
+                    if (!win) return;
+                    win.postMessage(
+                      JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+                      'https://www.youtube.com'
+                    );
+                    win.postMessage(
+                      JSON.stringify({
+                        event: 'command',
+                        func: 'addEventListener',
+                        args: ['onStateChange'],
+                      }),
+                      'https://www.youtube.com'
+                    );
+                  };
+                  sendHandshake();
+                  if (ytHandshakeTimerRef.current !== null) {
+                    window.clearTimeout(ytHandshakeTimerRef.current);
+                  }
+                  ytHandshakeTimerRef.current = window.setTimeout(sendHandshake, 450);
+                }}
+                testId="fullscreen-split-screen-preview"
+              />
             ) : clip.videoObjectUrl ? (
               <video
                 ref={videoRef}
@@ -403,22 +455,6 @@ export function FullscreenReviewModal({
                   style={{
                     transform: `translate(-50%, -50%) ${combinedTransform}`,
                   }}
-                />
-              </div>
-            ) : clip.framingLayout === 'split-screen' ? (
-              <div className="grid h-full w-full grid-rows-2 gap-0.5 bg-black">
-                <img
-                  src={clip.thumbnailUrl}
-                  alt={clip.title}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover object-top"
-                  style={{ transform: combinedTransform }}
-                />
-                <img
-                  src={project?.thumbnailUrl || clip.thumbnailUrl}
-                  alt="Second speaker angle"
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover object-center"
                 />
               </div>
             ) : (
@@ -496,6 +532,8 @@ export function FullscreenReviewModal({
               customFontFamily={clip.captionFontFamily}
               positionY={clip.captionPositionY}
               mode="fullscreen"
+              splitScreen={splitConfig}
+              isSplitScreen={splitActive}
               testId="fullscreen-caption-overlay"
             />
           )}

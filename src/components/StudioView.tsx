@@ -5,6 +5,7 @@ import {
   CalendarPlus,
   Check,
   Clock,
+  Columns2,
   Copy,
   Cpu,
   Crop,
@@ -44,6 +45,7 @@ import type {
   NleTool,
   SoundEffectCue,
   SourceProject,
+  SplitScreenConfig,
   SubtitleWord,
   TextOverlay,
   WhisperModelSize,
@@ -116,10 +118,22 @@ import { WordSyncTimeline } from './WordSyncTimeline';
 import { SoundEffectsPanel } from './SoundEffectsPanel';
 import { LumetriColorPanel } from './LumetriColorPanel';
 import { CropOverlay } from './CropOverlay';
+import { SplitScreenPreview } from './SplitScreenPreview';
+import {
+  SplitScreenCropOverlay,
+  SplitScreenInspectorCard,
+} from './SplitScreenCropOverlay';
 import {
   CaptionPreviewOverlay,
   CaptionStyleCardPreview,
 } from './CaptionPreviewOverlay';
+import {
+  createEnabledSplitScreenConfig,
+  getSplitScreenSeamPercent,
+  isSplitScreenActive,
+  resolveClipSplitScreenConfig,
+} from '../utils/splitScreenEngine';
+import { exportClipToVideo } from '../utils/videoExporter';
 import {
   CAPTION_FONT_OPTIONS,
   CAPTION_STYLE_CATEGORIES,
@@ -250,6 +264,10 @@ export function StudioView({
   const [redoStack, setRedoStack] = useState<HighlightClip[]>([]);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isCropMode, setIsCropMode] = useState<boolean>(false);
+  const [isSplitSetupOpen, setIsSplitSetupOpen] = useState<boolean>(false);
+  const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
+  const [exportVideoProgress, setExportVideoProgress] = useState<number>(0);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState<boolean>(false);
   const [tagDraft, setTagDraft] = useState<string>('');
   const [isGeneratingViralCopy, setIsGeneratingViralCopy] = useState<boolean>(false);
@@ -331,6 +349,11 @@ export function StudioView({
     setUndoStack([]);
     setRedoStack([]);
     setIsCropMode(false);
+    setIsSplitSetupOpen(false);
+    if (exportAbortRef.current) {
+      exportAbortRef.current.abort();
+      exportAbortRef.current = null;
+    }
     setTagDraft('');
     setViralCopyError(null);
     setCopiedViralPost(false);
@@ -391,6 +414,10 @@ export function StudioView({
         whisperAbortRef.current.abort();
         whisperAbortRef.current = null;
         cancelBrowserWhisperTranscription();
+      }
+      if (exportAbortRef.current) {
+        exportAbortRef.current.abort();
+        exportAbortRef.current = null;
       }
     };
   }, []);
@@ -750,6 +777,8 @@ export function StudioView({
   const colorGrade: ColorGrade = activeClip.colorGrade ?? DEFAULT_COLOR_GRADE;
   const motion: MotionTransform = activeClip.motion ?? DEFAULT_MOTION_TRANSFORM;
   const normalizedCrop: CropRect = normalizeCropRect(activeClip.crop ?? DEFAULT_CROP_RECT);
+  const splitActive = isSplitScreenActive(activeClip);
+  const splitConfig = resolveClipSplitScreenConfig(activeClip);
   const textOverlays = activeClip.textOverlays ?? [];
   const resolvedSelectedSegmentId =
     selectedSegmentId && activeClip.segments.some((s) => s.id === selectedSegmentId)
@@ -1741,6 +1770,83 @@ export function StudioView({
     setExportNotice('Exported Premiere timeline, viral metadata & subtitle package (.json).');
   };
 
+  const handleToggleGamingSplit = (enabled: boolean) => {
+    commitClipEdit((c) => {
+      const nextSplit = enabled
+        ? createEnabledSplitScreenConfig(c.splitScreen)
+        : { ...resolveClipSplitScreenConfig(c), enabled: false };
+      return {
+        ...c,
+        framingLayout: enabled ? 'split-screen' : 'speaker-track',
+        aspectRatio: enabled ? '9:16' : c.aspectRatio,
+        splitScreen: nextSplit,
+        ...(enabled && c.captionStyle === 'streamer-seam-pop'
+          ? { captionPositionY: getSplitScreenSeamPercent(nextSplit), captionWindowSize: 1 }
+          : {}),
+      };
+    });
+    if (!enabled) {
+      setIsSplitSetupOpen(false);
+    }
+  };
+
+  const handleUpdateSplitScreen = (nextSplit: SplitScreenConfig) => {
+    onUpdateClip(activeClip.id, (c) => ({
+      ...c,
+      framingLayout: nextSplit.enabled ? 'split-screen' : 'speaker-track',
+      splitScreen: nextSplit,
+      ...(nextSplit.enabled && c.captionStyle === 'streamer-seam-pop'
+        ? { captionPositionY: getSplitScreenSeamPercent(nextSplit), captionWindowSize: 1 }
+        : {}),
+    }));
+  };
+
+  const handleSnapCaptionsToSeam = (seamPercent: number) => {
+    commitClipEdit((c) => ({
+      ...c,
+      autoCaptionsEnabled: true,
+      captionStyle: 'streamer-seam-pop',
+      captionFontFamily: undefined,
+      captionWindowSize: 1,
+      captionPositionY: seamPercent,
+    }));
+  };
+
+  const handleExportVideo = async () => {
+    if (isExportingVideo) return;
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
+    setIsExportingVideo(true);
+    setExportVideoProgress(0);
+    setExportNotice(null);
+    try {
+      const result = await exportClipToVideo(activeClip, {
+        signal: ctrl.signal,
+        onProgress: (pct) => setExportVideoProgress(pct),
+      });
+      const url = URL.createObjectURL(result.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeClip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'cutline-clip'}.${result.fileExtension}`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setExportNotice(`Exported rendered ${activeClip.aspectRatio} video (.${result.fileExtension.toUpperCase()}).`);
+    } catch (err: unknown) {
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        setExportNotice(
+          err instanceof Error ? err.message : 'Unable to export rendered video.'
+        );
+      }
+    } finally {
+      exportAbortRef.current = null;
+      setIsExportingVideo(false);
+      setExportVideoProgress(0);
+    }
+  };
+
   const handleGenerateViralMetadata = async () => {
     setIsGeneratingViralCopy(true);
     setViralCopyError(null);
@@ -2047,8 +2153,8 @@ export function StudioView({
       {/* Center Stage: Preview Player + Timeline */}
       <section className="flex-1 min-w-0 xl:min-h-0 xl:overflow-y-auto flex flex-col justify-between p-4 sm:px-6 sm:py-4 gap-3.5">
         {/* Stage Header */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="min-w-[180px] flex-1">
             <p className="text-[11px] text-[#6B6862] truncate tabular-nums">
               {activeClip.sourceTitle}
               {activeClip.youtubeVideoId && (
@@ -2063,13 +2169,41 @@ export function StudioView({
             </h1>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 max-w-full">
+            <button
+              type="button"
+              data-testid="studio-gaming-split-btn"
+              onClick={() => handleToggleGamingSplit(!splitActive)}
+              aria-pressed={splitActive}
+              title="Gaming Split-Screen (Facecam Top + Gameplay Bottom)"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                splitActive
+                  ? 'border-[#141413] bg-[#141413] text-white'
+                  : 'border-[#E6E3DD] bg-white text-[#141413] hover:bg-[#F4F2EE]'
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Gaming Split</span>
+            </button>
+
+            {splitActive && (
+              <button
+                type="button"
+                data-testid="studio-open-split-setup-btn"
+                onClick={() => setIsSplitSetupOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#EA580C]/40 bg-[#FFF7ED] px-2.5 py-1.5 text-xs font-medium text-[#9A3412] hover:bg-[#FFEDD5] transition-colors whitespace-nowrap"
+              >
+                <Sliders className="h-3.5 w-3.5 text-[#EA580C]" aria-hidden="true" />
+                <span>Split Setup</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleToggleCropMode}
               aria-pressed={isCropMode}
               title="Interactive crop tool (G)"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 isCropMode
                   ? 'border-[#EA580C] bg-[#EA580C] text-white'
                   : isCropActive(normalizedCrop)
@@ -2089,7 +2223,7 @@ export function StudioView({
               type="button"
               onClick={() => setShowSafeArea((prev) => !prev)}
               aria-pressed={showSafeArea}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 showSafeArea
                   ? 'border-[#141413] bg-[#141413] text-white'
                   : 'border-[#E6E3DD] bg-white text-[#141413] hover:bg-[#F4F2EE]'
@@ -2106,7 +2240,7 @@ export function StudioView({
             <button
               type="button"
               onClick={() => onOpenScheduleModal(activeClip.id)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#EA580C] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#D24B08] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#EA580C] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#D24B08] transition-colors whitespace-nowrap"
             >
               <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Schedule clip</span>
@@ -2117,7 +2251,7 @@ export function StudioView({
               onClick={() => onDeleteClip(activeClip.id)}
               aria-label="Delete active clip"
               title="Delete clip"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#E6E3DD] bg-white text-[#6B6862] hover:border-[#DC2626]/40 hover:bg-[#FEF2F2] hover:text-[#B91C1C] transition-colors"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#E6E3DD] bg-white text-[#6B6862] hover:border-[#DC2626]/40 hover:bg-[#FEF2F2] hover:text-[#B91C1C] transition-colors shrink-0"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -2147,6 +2281,51 @@ export function StudioView({
                     Video track V1 hidden
                   </span>
                 </div>
+              ) : splitActive ? (
+                <SplitScreenPreview
+                  config={splitConfig}
+                  aspectRatio={activeClip.aspectRatio}
+                  videoObjectUrl={activeClip.videoObjectUrl}
+                  youtubeVideoId={activeClip.youtubeVideoId}
+                  thumbnailUrl={activeClip.thumbnailUrl}
+                  title={activeClip.title}
+                  isPlaying={isPlaying}
+                  currentTime={currentTime}
+                  sourceStartSec={activeClip.sourceStartSec}
+                  sourceEndSec={activeClip.sourceEndSec}
+                  playbackRate={playbackRate}
+                  audioMuted={Boolean(activeClip.audioMuted)}
+                  audioGainDb={activeClip.audioGainDb ?? 0}
+                  forceMuted={isFullscreen}
+                  flipHorizontal={motion.flipHorizontal}
+                  ytPlayStartSec={ytPlayStartSec}
+                  primaryVideoRef={videoRef}
+                  primaryYtIframeRef={ytIframeRef}
+                  onPrimaryYtLoad={() => {
+                    const sendHandshake = () => {
+                      const win = ytIframeRef.current?.contentWindow;
+                      if (!win) return;
+                      win.postMessage(
+                        JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+                        'https://www.youtube.com'
+                      );
+                      win.postMessage(
+                        JSON.stringify({
+                          event: 'command',
+                          func: 'addEventListener',
+                          args: ['onStateChange'],
+                        }),
+                        'https://www.youtube.com'
+                      );
+                    };
+                    sendHandshake();
+                    if (ytHandshakeTimerRef.current !== null) {
+                      window.clearTimeout(ytHandshakeTimerRef.current);
+                    }
+                    ytHandshakeTimerRef.current = window.setTimeout(sendHandshake, 450);
+                  }}
+                  testId="studio-split-screen-preview"
+                />
               ) : activeClip.videoObjectUrl && !isFullscreen ? (
                 <video
                   ref={videoRef}
@@ -2211,24 +2390,6 @@ export function StudioView({
                     style={{
                       transform: `translate(-50%, -50%) ${studioCombinedTransform}`,
                     }}
-                  />
-                </div>
-              ) : activeClip.framingLayout === 'split-screen' ? (
-                <div className="grid h-full w-full grid-rows-2 gap-0.5 bg-black">
-                  <img
-                    src={activeClip.thumbnailUrl}
-                    alt={activeClip.title}
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover object-top"
-                    style={{
-                      transform: studioCombinedTransform,
-                    }}
-                  />
-                  <img
-                    src={activeProject?.thumbnailUrl || activeClip.thumbnailUrl}
-                    alt="Second speaker angle"
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover object-center"
                   />
                 </div>
               ) : (
@@ -2307,6 +2468,8 @@ export function StudioView({
                 customFontFamily={activeClip.captionFontFamily}
                 positionY={activeClip.captionPositionY}
                 mode="preview"
+                splitScreen={splitConfig}
+                isSplitScreen={splitActive}
                 testId="live-caption-overlay"
               />
             )}
@@ -2975,12 +3138,21 @@ export function StudioView({
                         <button
                           key={preset.id}
                           type="button"
+                          data-testid={`caption-style-card-${preset.id}`}
                           aria-pressed={selected}
                           onClick={() =>
                             onUpdateClip(activeClip.id, (c) => ({
                               ...c,
                               captionStyle: preset.id,
                               captionFontFamily: undefined,
+                              ...(preset.id === 'streamer-seam-pop'
+                                ? {
+                                    captionWindowSize: 1,
+                                    captionPositionY: splitActive
+                                      ? getSplitScreenSeamPercent(splitConfig)
+                                      : 50,
+                                  }
+                                : {}),
                             }))
                           }
                           className={`rounded-lg border p-1.5 text-left transition-colors ${
@@ -3134,6 +3306,22 @@ export function StudioView({
               </div>
 
               <div className="space-y-3 border-t border-[#EFECE7] pt-4">
+                {splitActive && (
+                  <button
+                    type="button"
+                    data-testid="captions-snap-seam-btn"
+                    onClick={() =>
+                      handleSnapCaptionsToSeam(getSplitScreenSeamPercent(splitConfig))
+                    }
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#EA580C]/40 bg-[#FFF7ED] px-3 py-1.5 text-[11px] font-semibold text-[#9A3412] hover:bg-[#FFEDD5] transition-colors"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[#EA580C]" aria-hidden="true" />
+                    <span>
+                      Snap captions to {getSplitScreenSeamPercent(splitConfig)}% seam (Streamer Seam
+                      Pop)
+                    </span>
+                  </button>
+                )}
                 <div className="flex items-center justify-between">
                   <label
                     htmlFor="caption-position-slider"
@@ -3545,12 +3733,27 @@ export function StudioView({
               </div>
 
               <div className="space-y-2.5 border-t border-[#EFECE7] pt-4">
+                <SplitScreenInspectorCard
+                  config={splitConfig}
+                  isSplitEnabled={splitActive}
+                  onToggleSplit={handleToggleGamingSplit}
+                  onChange={handleUpdateSplitScreen}
+                  onOpenSetup={() => setIsSplitSetupOpen(true)}
+                  onSnapCaptionsToSeam={handleSnapCaptionsToSeam}
+                />
+              </div>
+
+              <div className="space-y-2.5 border-t border-[#EFECE7] pt-4">
                 <h3 className="text-xs font-semibold text-[#141413]">Auto-reframe layout</h3>
                 <div className="space-y-1.5">
                   {(
                     [
                       ['speaker-track', 'Speaker tracking', 'Follows active face across cuts'],
-                      ['split-screen', 'Two-speaker split', 'Stacks host and guest vertically'],
+                      [
+                        'split-screen',
+                        'Gaming Split-Screen',
+                        'Facecam on top + gameplay on bottom',
+                      ],
                       ['center-crop', 'Static center crop', 'Locks frame to center stage'],
                     ] as Array<[FramingLayout, string, string]>
                   ).map(([layoutId, title, desc]) => (
@@ -3558,9 +3761,19 @@ export function StudioView({
                       key={layoutId}
                       type="button"
                       aria-pressed={activeClip.framingLayout === layoutId}
-                      onClick={() =>
-                        commitClipEdit((c) => ({ ...c, framingLayout: layoutId }))
-                      }
+                      onClick={() => {
+                        if (layoutId === 'split-screen') {
+                          handleToggleGamingSplit(true);
+                        } else {
+                          commitClipEdit((c) => ({
+                            ...c,
+                            framingLayout: layoutId,
+                            splitScreen: c.splitScreen
+                              ? { ...c.splitScreen, enabled: false }
+                              : undefined,
+                          }));
+                        }
+                      }}
                       className={`w-full rounded-lg border px-3 py-2 text-left transition-colors ${
                         activeClip.framingLayout === layoutId
                           ? 'border-[#141413] bg-[#FAF9F7]'
@@ -4267,6 +4480,29 @@ export function StudioView({
 
                 <button
                   type="button"
+                  data-testid="export-rendered-video-btn"
+                  disabled={isExportingVideo}
+                  onClick={() => void handleExportVideo()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#EA580C] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#D24B08] disabled:opacity-60 transition-colors"
+                >
+                  {isExportingVideo ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      <span>Rendering {activeClip.aspectRatio} video ({exportVideoProgress}%)…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        Export {activeClip.aspectRatio}{' '}
+                        {splitActive ? 'Split-Screen ' : ''}Video (.WebM / .MP4)
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleDownloadSrt}
                   className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#E6E3DD] bg-white px-4 py-2 text-xs font-medium text-[#141413] hover:bg-[#FAF9F7] transition-colors"
                 >
@@ -4362,6 +4598,45 @@ export function StudioView({
             }}
           />
         </Suspense>
+      )}
+
+      {isSplitSetupOpen && !isFullscreen && (
+        <SplitScreenCropOverlay
+          config={splitConfig}
+          aspectRatio={activeClip.aspectRatio}
+          projectId={activeClip.projectId}
+          youtubeVideoId={activeClip.youtubeVideoId}
+          sourceUrl={activeProject?.sourceUrl}
+          videoObjectUrl={activeClip.videoObjectUrl}
+          thumbnailUrl={activeClip.thumbnailUrl}
+          title={activeClip.title}
+          currentTime={currentTime}
+          sourceStartSec={activeClip.sourceStartSec}
+          sourceEndSec={activeClip.sourceEndSec}
+          siblingClipCount={clips.filter((c) => c.projectId === activeClip.projectId).length}
+          captionWords={activeWindow.words}
+          activeWordId={activeWindow.activeWordId}
+          captionStyle={activeClip.captionStyle}
+          captionAnimation={activeClip.captionAnimation}
+          captionFontFamily={activeClip.captionFontFamily}
+          captionPositionY={activeClip.captionPositionY}
+          onChange={handleUpdateSplitScreen}
+          onSnapCaptionsToSeam={handleSnapCaptionsToSeam}
+          onApplyToAllProjectClips={(nextSplit) => {
+            const normalized = createEnabledSplitScreenConfig(nextSplit);
+            clips
+              .filter((c) => c.projectId === activeClip.projectId)
+              .forEach((c) => {
+                onUpdateClip(c.id, (prev) => ({
+                  ...prev,
+                  aspectRatio: '9:16',
+                  framingLayout: 'split-screen',
+                  splitScreen: normalized,
+                }));
+              });
+          }}
+          onClose={() => setIsSplitSetupOpen(false)}
+        />
       )}
     </div>
   );

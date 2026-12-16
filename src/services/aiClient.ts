@@ -4,10 +4,12 @@ import type {
   DetectedScene,
   EditIntensity,
   EditingStylePreferenceId,
+  FramingLayout,
   HighlightClip,
   SocialPlatform,
   SourcePlatform,
   SourceProject,
+  SplitScreenConfig,
   SubtitleWord,
 } from '../types';
 import { STUDIO_IMAGES } from '../data/seedData';
@@ -18,10 +20,23 @@ import { normalizeClipWords } from '../utils/wordSyncEngine';
 import { getEditingStylePreset } from '../utils/editingPresets';
 import { buildAutomatedSoundEffects } from '../utils/soundEffectsEngine';
 import {
+  createEnabledSplitScreenConfig,
+  getSplitScreenSeamPercent,
+} from '../utils/splitScreenEngine';
+import {
   buildDefaultClipDescription,
   mergeViralTags,
   normalizeHashtags,
 } from '../utils/viralMetadata';
+import { extractRepresentativeFramesForVision } from '../utils/videoFrameExtractor';
+import {
+  buildFacecamCacheKey,
+  getCachedFacecamDetection,
+  sanitizeFacecamDetection,
+  setCachedFacecamDetection,
+  type RawFacecamDetectionResponse,
+  type ValidatedFacecamDetection,
+} from '../utils/facecamDetector';
 
 async function parseApiJsonResponse<T extends { error?: string }>(
   response: Response,
@@ -66,6 +81,8 @@ export interface AnalyzeVideoRequest {
   editIntensity: EditIntensity;
   captionStyle: CaptionStyleId;
   aspectRatio: AspectRatioMode;
+  framingLayout?: FramingLayout;
+  splitScreen?: SplitScreenConfig;
   editingPresetId?: EditingStylePreferenceId;
   autoCaptionsEnabled?: boolean;
   autoSfxEnabled?: boolean;
@@ -260,6 +277,12 @@ export async function analyzeVideoWithAI(
       FALLBACK_THUMBS[idx % FALLBACK_THUMBS.length];
 
     const preset = getEditingStylePreset(req.editingPresetId);
+    const useSplitScreen =
+      Boolean(req.splitScreen?.enabled) || req.framingLayout === 'split-screen';
+    const resolvedSplitScreen = useSplitScreen
+      ? createEnabledSplitScreenConfig(req.splitScreen)
+      : undefined;
+    const isSeamPop = req.captionStyle === 'streamer-seam-pop';
 
     return {
       id: clipId,
@@ -268,7 +291,11 @@ export async function analyzeVideoWithAI(
       youtubeVideoId: resolvedMeta?.youtubeVideoId,
       title: raw.title || `Highlight Clip ${idx + 1}`,
       hookTitle: raw.hookTitle || raw.title || `Highlight ${idx + 1}`,
-      sceneNotes: raw.sceneNotes || 'Speaker-tracked vertical framing.',
+      sceneNotes:
+        raw.sceneNotes ||
+        (useSplitScreen
+          ? 'Gaming 9:16 split-screen (facecam top + gameplay bottom).'
+          : 'Speaker-tracked vertical framing.'),
       thumbnailUrl: thumb,
       videoObjectUrl: req.videoObjectUrl,
       sourceStartSec: startSec,
@@ -287,15 +314,18 @@ export async function analyzeVideoWithAI(
         },
       ],
       captionStyle: req.captionStyle,
-      captionPositionY: preset.captionPositionY,
-      captionWindowSize: preset.captionWindowSize,
+      captionPositionY: isSeamPop
+        ? getSplitScreenSeamPercent(resolvedSplitScreen)
+        : preset.captionPositionY,
+      captionWindowSize: isSeamPop ? 1 : preset.captionWindowSize,
       autoCaptionsEnabled: req.autoCaptionsEnabled ?? true,
       captionLanguage: req.language ?? 'English',
       captionSource: payload.captionSource ?? 'video-context',
       editingPresetId: preset.id,
       showHookBanner: preset.showHookBanner,
       aspectRatio: req.aspectRatio,
-      framingLayout: preset.framingLayout,
+      framingLayout: useSplitScreen ? 'split-screen' : req.framingLayout ?? preset.framingLayout,
+      splitScreen: resolvedSplitScreen,
       cropOffsetX: 0,
       zoomLevel: preset.zoomLevel,
       editIntensity: req.editIntensity,
@@ -475,4 +505,75 @@ export async function generateAutoCaptionsWithAI(input: {
     captionSource: payload.captionSource ?? 'video-context',
     heardTranscript: payload.heardTranscript,
   };
+}
+
+export interface DetectFacecamRequest {
+  sourceVideoId?: string;
+  projectId?: string;
+  youtubeVideoId?: string;
+  sourceUrl?: string;
+  fileName?: string;
+  fileSize?: number;
+  videoObjectUrl?: string;
+  thumbnailUrl?: string;
+  startSec?: number;
+  endSec?: number;
+  existingKeyframes?: Array<{ timestampSec: number; dataUrl: string }>;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}
+
+export async function detectFacecamLayoutWithAI(
+  req: DetectFacecamRequest
+): Promise<ValidatedFacecamDetection> {
+  const cacheKey = buildFacecamCacheKey({
+    sourceVideoId: req.sourceVideoId,
+    projectId: req.projectId,
+    youtubeVideoId: req.youtubeVideoId,
+    sourceUrl: req.sourceUrl,
+    fileName: req.fileName,
+    fileSize: req.fileSize,
+    videoObjectUrl: req.videoObjectUrl,
+    thumbnailUrl: req.thumbnailUrl,
+  });
+
+  if (!req.forceRefresh) {
+    const cached = getCachedFacecamDetection(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  }
+
+  const frames = await extractRepresentativeFramesForVision({
+    videoObjectUrl: req.videoObjectUrl,
+    sourceUrl: req.sourceUrl,
+    youtubeVideoId: req.youtubeVideoId,
+    thumbnailUrl: req.thumbnailUrl,
+    startSec: req.startSec,
+    endSec: req.endSec,
+    existingKeyframes: req.existingKeyframes,
+    signal: req.signal,
+  });
+
+  const response = await fetch('/api/detect-facecam', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: req.signal,
+    body: JSON.stringify({
+      frames,
+      youtubeVideoId: req.youtubeVideoId,
+      sourceUrl: req.sourceUrl,
+      thumbnailUrl: req.thumbnailUrl,
+      startSec: req.startSec,
+      endSec: req.endSec,
+    }),
+  });
+
+  const rawPayload = await parseApiJsonResponse<
+    RawFacecamDetectionResponse & { error?: string }
+  >(response, 'Auto-detect facecam');
+
+  const validated = sanitizeFacecamDetection(rawPayload);
+  setCachedFacecamDetection(cacheKey, validated);
+  return validated;
 }

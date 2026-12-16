@@ -744,6 +744,191 @@ function runFfmpegToMonoWav(
   });
 }
 
+function runFfmpegGrabFrame(
+  inputPath: string,
+  timestampSec = 10
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-ss',
+      Math.max(0, timestampSec).toFixed(2),
+      '-i',
+      inputPath,
+      '-frames:v',
+      '1',
+      '-vf',
+      "scale='min(640,iw)':-2",
+      '-q:v',
+      '4',
+      '-f',
+      'image2',
+      'pipe:1',
+    ];
+    const child = spawn('ffmpeg', args, { shell: false });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let stderrText = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error('Timed out while grabbing a representative video frame.'));
+    }, 12000);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.byteLength;
+      if (totalBytes <= 4 * 1024 * 1024) {
+        chunks.push(chunk);
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrText.length < 2048) {
+        stderrText += chunk.toString('utf8');
+      }
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const buf = Buffer.concat(chunks);
+      if (code !== 0 || buf.length < 128) {
+        reject(new Error(stderrText.trim() || 'Could not extract frame from remote video.'));
+        return;
+      }
+      resolve(buf);
+    });
+  });
+}
+
+async function fetchSafeExternalImagePart(
+  imageUrl: string
+): Promise<{ mimeType: string; data: string } | null> {
+  try {
+    const safeUrl = await assertSafeExternalHttpUrl(imageUrl);
+    const res = await fetch(safeUrl.toString(), {
+      signal: AbortSignal.timeout(5000),
+      headers: { 'User-Agent': 'Cutline-Frame-Proxy/1.0' },
+    });
+    if (!res.ok) return null;
+    const contentType = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (!contentType.startsWith('image/')) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) return null;
+    return {
+      mimeType: contentType === 'image/png' || contentType === 'image/webp' ? contentType : 'image/jpeg',
+      data: buf.toString('base64'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveServerFrameImage(params: {
+  youtubeVideoId?: string;
+  sourceUrl?: string;
+  thumbnailUrl?: string;
+  timestampSec?: number;
+}): Promise<{ mimeType: string; data: string; source: string } | null> {
+  const ytId =
+    (params.youtubeVideoId || '').trim() ||
+    (params.sourceUrl ? extractYouTubeIdServer(params.sourceUrl) : null) ||
+    '';
+
+  if (ytId && /^[A-Za-z0-9_-]{11}$/.test(ytId)) {
+    const candidates = [
+      `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`,
+      `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+    ];
+    for (const candidateUrl of candidates) {
+      const part = await fetchImageInlinePart(candidateUrl);
+      if (part?.inlineData?.data) {
+        return {
+          mimeType: part.inlineData.mimeType,
+          data: part.inlineData.data,
+          source: 'youtube-thumbnail',
+        };
+      }
+    }
+  }
+
+  const thumb = (params.thumbnailUrl || '').trim();
+  if (thumb.startsWith('data:image/')) {
+    const parsed = parseDataUrl(thumb);
+    if (parsed) {
+      return { ...parsed, source: 'inline-thumbnail' };
+    }
+  }
+
+  if (thumb.startsWith('/')) {
+    const cleanRel = thumb.split('?')[0].replace(/^\/+/, '');
+    const allowedRoots = [
+      path.resolve(__dirname, 'src', 'assets'),
+      path.resolve(__dirname, 'dist', 'assets'),
+    ];
+    const resolvedPath = path.resolve(__dirname, cleanRel);
+    const isInsideAssets = allowedRoots.some((root) =>
+      resolvedPath.startsWith(root + path.sep)
+    );
+    if (isInsideAssets) {
+      try {
+        const fileBuf = await fs.readFile(resolvedPath);
+        const ext = path.extname(resolvedPath).toLowerCase();
+        const mimeType =
+          ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+        return {
+          mimeType,
+          data: fileBuf.toString('base64'),
+          source: 'local-asset',
+        };
+      } catch {
+        // Ignore unreadable local asset
+      }
+    }
+  }
+
+  if (/^https?:\/\//i.test(thumb)) {
+    const remoteThumb = await fetchSafeExternalImagePart(thumb);
+    if (remoteThumb) {
+      return { ...remoteThumb, source: 'remote-thumbnail' };
+    }
+  }
+
+  const rawSourceUrl = (params.sourceUrl || '').trim();
+  if (/^https?:\/\//i.test(rawSourceUrl) && !extractYouTubeIdServer(rawSourceUrl)) {
+    let tempDir: string | null = null;
+    try {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cutline-frame-'));
+      const tempVideoPath = path.join(tempDir, 'remote-video');
+      await fetchRemoteMediaBounded(rawSourceUrl, tempVideoPath);
+      const frameBuf = await runFfmpegGrabFrame(tempVideoPath, params.timestampSec ?? 8);
+      return {
+        mimeType: 'image/jpeg',
+        data: frameBuf.toString('base64'),
+        source: 'remote-video-ffmpeg',
+      };
+    } catch {
+      return null;
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  return null;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -1874,6 +2059,234 @@ async function startServer() {
       }
 
       res.json(responsePayload);
+    } catch (err: unknown) {
+      const { status, message } = extractReadableError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/fetch-frame', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        youtubeVideoId?: string;
+        sourceUrl?: string;
+        thumbnailUrl?: string;
+        timestampSec?: number;
+      };
+      const resolved = await resolveServerFrameImage({
+        youtubeVideoId: body.youtubeVideoId,
+        sourceUrl: body.sourceUrl,
+        thumbnailUrl: body.thumbnailUrl,
+        timestampSec: Number(body.timestampSec) || 8,
+      });
+      if (!resolved) {
+        res.status(404).json({
+          error: 'Could not retrieve a representative frame from this remote source.',
+        });
+        return;
+      }
+      res.json({
+        dataUrl: `data:${resolved.mimeType};base64,${resolved.data}`,
+        mimeType: resolved.mimeType,
+        source: resolved.source,
+      });
+    } catch (err: unknown) {
+      const { status, message } = extractReadableError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/detect-facecam', async (req: Request, res: Response) => {
+    try {
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets to run Auto-Detect Facecam.',
+        });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        frames?: Array<{ timestampSec?: number; dataUrl?: string }>;
+        youtubeVideoId?: string;
+        sourceUrl?: string;
+        thumbnailUrl?: string;
+        startSec?: number;
+        endSec?: number;
+      };
+
+      const imageInputs: Array<{ mimeType: string; data: string; timestampSec?: number }> = [];
+      const rawFrames = Array.isArray(body.frames) ? body.frames.slice(0, 2) : [];
+      for (const frame of rawFrames) {
+        if (frame && typeof frame.dataUrl === 'string') {
+          const parsed = parseDataUrl(frame.dataUrl);
+          if (parsed) {
+            imageInputs.push({
+              mimeType: parsed.mimeType,
+              data: parsed.data,
+              timestampSec: Number(frame.timestampSec) || 0,
+            });
+          }
+        }
+      }
+
+      if (imageInputs.length === 0) {
+        const start = Number(body.startSec) || 0;
+        const end = Number(body.endSec) || start + 30;
+        const serverFrame = await resolveServerFrameImage({
+          youtubeVideoId: body.youtubeVideoId,
+          sourceUrl: body.sourceUrl,
+          thumbnailUrl: body.thumbnailUrl,
+          timestampSec: start + (end - start) * 0.35,
+        });
+        if (serverFrame) {
+          imageInputs.push({
+            mimeType: serverFrame.mimeType,
+            data: serverFrame.data,
+            timestampSec: start,
+          });
+        }
+      }
+
+      if (imageInputs.length === 0) {
+        res.status(400).json({
+          error:
+            'No video frame was available to scan for a streamer webcam. Try uploading the video or selecting a corner preset manually.',
+        });
+        return;
+      }
+
+      const facecamPrompt = [
+        'Analyze this 16:9 gaming or livestream frame to locate two regions using normalized 0.0-1.0 coordinates (where x=0,y=0 is top-left and x=1,y=1 is bottom-right):',
+        '1) facecamBox: The streamer webcam/facecam overlay box (including green-screen person cutouts with no visible border). Frame the streamer head and shoulders cleanly without clipping the top of the head.',
+        '2) gameplayBox: The primary gameplay / action focus box. EXCLUDE the webcam corner so the streamer is not duplicated in the bottom gameplay pane.',
+        'Classify facecamStyle accurately:',
+        '- "boxed": visible rectangular webcam border/PIP in a corner or edge',
+        '- "greenscreen": background-removed streamer person overlaid directly onto gameplay',
+        '- "fullscreen": camera fills essentially the entire frame with no separate gameplay underneath (Just Chatting / IRL / solo podcast)',
+        '- "none": pure gameplay or screen recording with no visible streamer webcam',
+        'Set hasFacecam=true ONLY if a distinct webcam/facecam person is clearly visible.',
+        'Set confidence (0.0 to 1.0) honestly. If there is no webcam or you are unsure (< 0.45), set hasFacecam=false or confidence < 0.45.',
+        'Keep all coordinates strictly within [0.0, 1.0] with x + width <= 1.0 and y + height <= 1.0.',
+      ].join('\n');
+
+      const facecamSchema = {
+        type: 'object',
+        properties: {
+          hasFacecam: { type: 'boolean' },
+          confidence: { type: 'number' },
+          facecamStyle: {
+            type: 'string',
+            enum: ['boxed', 'greenscreen', 'fullscreen', 'none'],
+          },
+          corner: {
+            type: 'string',
+            enum: ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'center', 'none'],
+          },
+          facecamBox: {
+            type: 'object',
+            properties: {
+              x: { type: 'number' },
+              y: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+            },
+            required: ['x', 'y', 'width', 'height'],
+          },
+          gameplayBox: {
+            type: 'object',
+            properties: {
+              x: { type: 'number' },
+              y: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+            },
+            required: ['x', 'y', 'width', 'height'],
+          },
+          reason: { type: 'string' },
+        },
+        required: [
+          'hasFacecam',
+          'confidence',
+          'facecamStyle',
+          'corner',
+          'facecamBox',
+          'gameplayBox',
+          'reason',
+        ],
+      };
+
+      const interactionInput = [
+        ...imageInputs.map((img) => ({
+          type: 'image' as const,
+          mime_type: img.mimeType,
+          data: img.data,
+        })),
+        {
+          type: 'text' as const,
+          text: facecamPrompt,
+        },
+      ];
+
+      const attemptPlan = buildModelAttemptPlan(0).slice(0, 2);
+      let rawJsonText = '';
+      let lastErr: unknown = null;
+
+      for (const attempt of attemptPlan) {
+        if (isModelCoolingDown(attempt.model)) {
+          continue;
+        }
+        try {
+          const interaction = await withTimeout(
+            ai.interactions.create({
+              model: attempt.model,
+              input: interactionInput,
+              system_instruction:
+                'You are a precise computer-vision framing assistant for vertical 9:16 gaming split-screen Shorts. Return strict JSON matching the schema.',
+              generation_config:
+                attempt.model === 'gemini-4-hydrogen'
+                  ? { thinking_level: 'low' }
+                  : undefined,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: facecamSchema,
+              },
+              store: false,
+            }),
+            Math.min(attempt.timeoutMs, 7_500),
+            `Facecam vision (${attempt.model})`
+          );
+          rawJsonText = (interaction.output_text ?? '').trim();
+          if (rawJsonText) break;
+        } catch (err: unknown) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : '';
+          if (isAuthErrorMessage(msg)) {
+            throw err;
+          }
+          if (
+            isQuotaErrorMessage(msg) ||
+            msg.includes('503') ||
+            msg.includes('timed out') ||
+            msg.toLowerCase().includes('high demand')
+          ) {
+            markModelQuotaCooldown(attempt.model, msg);
+          }
+        }
+      }
+
+      if (!rawJsonText) {
+        if (lastErr) throw lastErr;
+        res.status(502).json({
+          error: 'Gemini Vision returned an empty response while scanning for a webcam.',
+        });
+        return;
+      }
+
+      const parsed = safeParseJsonObject<Record<string, unknown>>(rawJsonText);
+      res.json(parsed);
     } catch (err: unknown) {
       const { status, message } = extractReadableError(err);
       res.status(status).json({ error: message });

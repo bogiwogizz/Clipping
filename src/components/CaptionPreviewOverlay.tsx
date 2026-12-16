@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import type { CaptionAnimationId, SubtitleWord } from '../types';
+import type { CaptionAnimationId, SplitScreenConfig, SubtitleWord } from '../types';
 import {
   filterWordsForAnimation,
   getCaptionAnimationPreset,
@@ -8,7 +8,11 @@ import {
   resolveCaptionRenderStyles,
   type CaptionStylePreset,
 } from '../utils/captionStyles';
-import { getViralSprintWordAccent } from '../utils/editingPresets';
+import {
+  getStreamerSeamPopAccent,
+  getViralSprintWordAccent,
+} from '../utils/editingPresets';
+import { getSplitScreenSeamPercent } from '../utils/splitScreenEngine';
 
 interface CaptionPreviewOverlayProps {
   words: SubtitleWord[];
@@ -19,7 +23,19 @@ interface CaptionPreviewOverlayProps {
   customFontFamily?: string;
   positionY: number;
   mode: 'preview' | 'fullscreen';
+  splitScreen?: SplitScreenConfig | null;
+  isSplitScreen?: boolean;
   testId?: string;
+}
+
+function deriveWordColorCycleIndex(word: SubtitleWord, fallbackIndex: number): number {
+  const match = /(\d+)$/.exec(word.id);
+  if (match) return Number(match[1]);
+  let hash = fallbackIndex;
+  for (let i = 0; i < word.text.length; i += 1) {
+    hash += word.text.charCodeAt(i);
+  }
+  return hash;
 }
 
 export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React.memo(
@@ -32,6 +48,8 @@ export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React
     customFontFamily,
     positionY,
     mode,
+    splitScreen,
+    isSplitScreen,
     testId,
   }) => {
     const resolved = useMemo(
@@ -39,21 +57,46 @@ export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React
       [styleId, customFontFamily, mode]
     );
 
+    const isStreamerSeamPop = resolved.preset.id === 'streamer-seam-pop';
+    const effectiveAnimationId: CaptionAnimationId | undefined =
+      isStreamerSeamPop && (!animationId || animationId === 'none')
+        ? 'bouncy-pop'
+        : animationId;
+
     const animationPreset = useMemo(
-      () => getCaptionAnimationPreset(animationId),
-      [animationId]
+      () => getCaptionAnimationPreset(effectiveAnimationId),
+      [effectiveAnimationId]
     );
 
-    const { visibleWords, activeIndex } = useMemo(
-      () => filterWordsForAnimation(words, activeWordId, animationPreset.id),
-      [words, activeWordId, animationPreset.id]
-    );
+    const { visibleWords, activeIndex } = useMemo(() => {
+      if (isStreamerSeamPop && words.length > 0) {
+        const idx =
+          activeWordId !== null ? words.findIndex((w) => w.id === activeWordId) : 0;
+        const picked = words[idx >= 0 ? idx : 0];
+        return { visibleWords: [picked], activeIndex: 0 };
+      }
+      return filterWordsForAnimation(words, activeWordId, animationPreset.id);
+    }, [isStreamerSeamPop, words, activeWordId, animationPreset.id]);
 
     if (visibleWords.length === 0) return null;
 
     const isViralSprint = resolved.preset.id === 'viral-sprint';
     const chunkKey = `${words[0]?.id ?? 'chunk'}-${animationPreset.id}-${animationPreviewNonce}`;
-    const safePosY = Number.isFinite(positionY) ? Math.max(8, Math.min(92, positionY)) : 72;
+    const seamAnchorY = isStreamerSeamPop
+      ? isSplitScreen && splitScreen
+        ? getSplitScreenSeamPercent(splitScreen)
+        : 50
+      : positionY;
+    const safePosY = Number.isFinite(seamAnchorY) ? Math.max(8, Math.min(92, seamAnchorY)) : 72;
+
+    const seamParagraphStyle = isStreamerSeamPop
+      ? {
+          ...resolved.paragraphStyle,
+          fontSize: mode === 'fullscreen' ? '36px' : '22px',
+          WebkitTextStroke: mode === 'fullscreen' ? '3.5px #000000' : '2.2px #000000',
+          paintOrder: 'stroke fill' as const,
+        }
+      : resolved.paragraphStyle;
 
     return (
       <div
@@ -61,7 +104,8 @@ export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React
         data-caption-style={resolved.preset.id}
         data-caption-animation={animationPreset.id}
         data-caption-font={customFontFamily || resolved.preset.base.fontFamily}
-        className={`pointer-events-none absolute flex justify-center text-center ${
+        data-caption-pos-y={safePosY}
+        className={`pointer-events-none absolute z-10 flex justify-center text-center ${
           mode === 'fullscreen' ? 'inset-x-6' : 'inset-x-3'
         }`}
         style={{ top: `${safePosY}%`, transform: 'translateY(-50%)' }}
@@ -73,20 +117,28 @@ export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React
           } ${animationPreset.containerClass ?? ''}`}
           style={{
             ...resolved.containerStyle,
-            ...resolved.paragraphStyle,
+            ...seamParagraphStyle,
           }}
         >
           {visibleWords.map((word, index) => {
             const isActive = index === activeIndex;
             const activeStyle =
-              isActive && isViralSprint
+              isActive && isStreamerSeamPop
                 ? {
                     ...resolved.activeWordStyle,
-                    ...getViralSprintWordAccent(word.text, index),
+                    ...getStreamerSeamPopAccent(deriveWordColorCycleIndex(word, index)),
+                    WebkitTextStroke:
+                      mode === 'fullscreen' ? '3.5px #000000' : '2.2px #000000',
+                    paintOrder: 'stroke fill' as const,
                   }
-                : isActive
-                  ? resolved.activeWordStyle
-                  : resolved.inactiveWordStyle;
+                : isActive && isViralSprint
+                  ? {
+                      ...resolved.activeWordStyle,
+                      ...getViralSprintWordAccent(word.text, index),
+                    }
+                  : isActive
+                    ? resolved.activeWordStyle
+                    : resolved.inactiveWordStyle;
 
             const wordKey = isActive
               ? `${word.id}-active-${animationPreset.id}-${animationPreviewNonce}`

@@ -3,14 +3,20 @@ import type {
   CaptionSource,
   CaptionStyleId,
   EditIntensity,
+  FramingLayout,
   HighlightClip,
   SourceProject,
+  SplitScreenConfig,
   SubtitleWord,
   WhisperModelSize,
 } from '../types';
 import { STUDIO_IMAGES } from '../data/seedData';
 import { formatTimecode } from './clipEngine';
 import { buildAutomatedSoundEffects } from './soundEffectsEngine';
+import {
+  createEnabledSplitScreenConfig,
+  getSplitScreenSeamPercent,
+} from './splitScreenEngine';
 import { buildDefaultClipDescription, mergeViralTags } from './viralMetadata';
 
 export interface ManualTimingDraft {
@@ -225,6 +231,8 @@ export interface BuildManualClipsParams {
   project: SourceProject;
   timings: ValidatedManualTiming[];
   aspectRatio: AspectRatioMode;
+  framingLayout?: FramingLayout;
+  splitScreen?: SplitScreenConfig;
   captionStyle: CaptionStyleId;
   editIntensity: EditIntensity;
   autoCaptionsEnabled: boolean;
@@ -287,7 +295,11 @@ export function buildManualClipsFromRanges(params: BuildManualClipsParams): High
         },
       ],
       captionStyle: params.captionStyle,
-      captionPositionY: 72,
+      captionPositionY:
+        params.captionStyle === 'streamer-seam-pop'
+          ? getSplitScreenSeamPercent(params.splitScreen)
+          : 72,
+      captionWindowSize: params.captionStyle === 'streamer-seam-pop' ? 1 : undefined,
       captionSyncOffsetSec: 0,
       autoCaptionsEnabled: params.autoCaptionsEnabled,
       captionLanguage: params.captionLanguage,
@@ -295,7 +307,14 @@ export function buildManualClipsFromRanges(params: BuildManualClipsParams): High
       whisperModelUsed: captionData?.whisperModelUsed,
       showHookBanner: false,
       aspectRatio: params.aspectRatio,
-      framingLayout: 'speaker-track',
+      framingLayout:
+        params.splitScreen?.enabled || params.framingLayout === 'split-screen'
+          ? 'split-screen'
+          : params.framingLayout ?? 'speaker-track',
+      splitScreen:
+        params.splitScreen?.enabled || params.framingLayout === 'split-screen'
+          ? createEnabledSplitScreenConfig(params.splitScreen)
+          : undefined,
       cropOffsetX: 0,
       zoomLevel: 1.04,
       editIntensity: params.editIntensity,

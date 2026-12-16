@@ -266,3 +266,22 @@ export function getViralSprintWordAccent(
     textShadow: '0 0 16px rgba(57,255,20,0.78), 0 3px 10px rgba(0,0,0,0.96)',
   };
 }
+
+export const STREAMER_SEAM_POP_COLORS = [
+  '#FACC15', // yellow
+  '#FB923C', // orange
+  '#22D3EE', // cyan
+  '#EC4899', // hot pink
+  '#FFFFFF', // crisp white
+] as const;
+
+export function getStreamerSeamPopAccent(wordIndex: number): ViralSprintAccentStyle {
+  const safeIndex = Math.abs(Math.trunc(wordIndex)) % STREAMER_SEAM_POP_COLORS.length;
+  const color = STREAMER_SEAM_POP_COLORS[safeIndex];
+  return {
+    color,
+    textShadow: `0 4px 12px rgba(0,0,0,0.98), 0 2px 3px rgba(0,0,0,1), 0 0 14px ${
+      color === '#FFFFFF' ? 'rgba(255,255,255,0.4)' : `${color}77`
+    }`,
+  };
+}
