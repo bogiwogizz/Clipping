@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Loader2, Sparkles, X } from 'lucide-react';
 import type { HighlightClip, ScheduledPost, ScheduleStatus, SocialPlatform } from '../types';
 import { generateSocialCopyWithAI } from '../services/aiClient';
+import { isValidIsoDate, isValidTime24 } from '../utils/clipEngine';
 import { normalizeHashtags } from '../utils/viralMetadata';
 
 interface ScheduleModalProps {
@@ -47,6 +48,9 @@ export function ScheduleModal({
   const [formError, setFormError] = useState<string | null>(null);
 
   const isBulkMode = !editingPost && initialClipIds.length > 1;
+  const latestClipsRef = useRef(clips);
+  latestClipsRef.current = clips;
+  const initialClipIdsKey = initialClipIds.join('|');
 
   useEffect(() => {
     if (!open) return;
@@ -55,24 +59,28 @@ export function ScheduleModal({
     if (editingPost) {
       setSelectedClipId(editingPost.clipId);
       setSelectedPlatforms(editingPost.platforms);
-      setScheduledDate(editingPost.scheduledDate);
-      setScheduledTime(editingPost.scheduledTime);
+      setScheduledDate(
+        isValidIsoDate(editingPost.scheduledDate) ? editingPost.scheduledDate : '2026-12-04'
+      );
+      setScheduledTime(isValidTime24(editingPost.scheduledTime) ? editingPost.scheduledTime : '18:00');
       setCaption(editingPost.caption);
       setHashtagsText(editingPost.hashtags.join(', '));
       setStatus(editingPost.status);
       return;
     }
 
-    const firstClipId = initialClipIds[0] || clips[0]?.id || '';
-    const found = clips.find((c) => c.id === firstClipId) ?? clips[0];
+    const availableClips = latestClipsRef.current;
+    const firstClipId = initialClipIds[0] || availableClips[0]?.id || '';
+    const found = availableClips.find((c) => c.id === firstClipId) ?? availableClips[0];
     setSelectedClipId(found?.id ?? '');
     setSelectedPlatforms(['youtube', 'tiktok']);
-    setScheduledDate(initialDate || '2026-12-04');
+    setScheduledDate(initialDate && isValidIsoDate(initialDate) ? initialDate : '2026-12-04');
     setScheduledTime('18:00');
     setCaption(found ? found.description || `${found.hookTitle} — ${found.title}` : '');
     setHashtagsText(found ? found.tags.join(', ') : 'shorts, viral, fyp, reels, tiktok');
     setStatus('scheduled');
-  }, [open, editingPost, initialClipIds, initialDate, clips]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, editingPost?.id, initialClipIdsKey, initialDate]);
 
   useEffect(() => {
     if (!open) return;
@@ -132,8 +140,8 @@ export function ScheduleModal({
       setFormError('Select at least one destination platform.');
       return;
     }
-    if (!scheduledDate || !scheduledTime) {
-      setFormError('Choose both a date and time for publishing.');
+    if (!isValidIsoDate(scheduledDate) || !isValidTime24(scheduledTime)) {
+      setFormError('Enter a valid publish date (YYYY-MM-DD) and time (HH:MM).');
       return;
     }
     if (!caption.trim()) {
@@ -145,6 +153,10 @@ export function ScheduleModal({
 
     if (isBulkMode) {
       const targetClips = clips.filter((c) => initialClipIds.includes(c.id));
+      if (targetClips.length === 0) {
+        setFormError('None of the selected clips are available to schedule.');
+        return;
+      }
       const baseDate = new Date(`${scheduledDate}T12:00:00`);
       const batchPosts: ScheduledPost[] = targetClips.map((clip, idx) => {
         const d = new Date(baseDate);

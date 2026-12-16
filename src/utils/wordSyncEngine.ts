@@ -31,9 +31,60 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function resolveClipMaxSec(words: SubtitleWord[], clipDurationSec: number): number {
-  const lastEnd = words.length > 0 ? words[words.length - 1].end : 0;
-  return Math.max(MIN_WORD_DURATION_SEC, clipDurationSec, lastEnd);
+function resolveClipMaxSec(_words: SubtitleWord[], clipDurationSec: number): number {
+  const safeDuration =
+    Number.isFinite(clipDurationSec) && clipDurationSec > 0 ? clipDurationSec : 30;
+  return Math.max(MIN_WORD_DURATION_SEC, safeDuration);
+}
+
+/**
+ * Normalizes any SubtitleWord[] array into strictly finite, monotonic, non-overlapping
+ * word bounds clamped to `[0, clipDurationSec]`.
+ */
+export function normalizeClipWords(
+  words: SubtitleWord[],
+  clipDurationSec: number,
+  options?: { dropBeyondDuration?: boolean }
+): SubtitleWord[] {
+  if (!Array.isArray(words) || words.length === 0) return [];
+
+  const maxSec = resolveClipMaxSec(words, clipDurationSec);
+  const dropBeyond = Boolean(options?.dropBeyondDuration);
+  const normalized: SubtitleWord[] = [];
+  let prevEnd = 0;
+
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i];
+    if (!word || typeof word.text !== 'string') continue;
+    const text = word.text.trim();
+    if (!text) continue;
+
+    const rawStart = Number.isFinite(word.start) ? word.start : prevEnd;
+    if (dropBeyond && rawStart >= maxSec - 0.02) {
+      continue;
+    }
+
+    const maxStart = Math.max(0, maxSec - MIN_WORD_DURATION_SEC);
+    const start = roundWordTime(clamp(rawStart, prevEnd, maxStart));
+    const rawDuration =
+      Number.isFinite(word.end) && word.end > rawStart
+        ? Math.max(MIN_WORD_DURATION_SEC, word.end - rawStart)
+        : 0.28;
+    const minEnd = Math.min(maxSec, start + MIN_WORD_DURATION_SEC);
+    const end = roundWordTime(clamp(start + rawDuration, minEnd, maxSec));
+
+    if (end <= start) continue;
+
+    normalized.push({
+      id: word.id || `w-${normalized.length + 1}`,
+      text,
+      start,
+      end,
+    });
+    prevEnd = end;
+  }
+
+  return normalized;
 }
 
 /**

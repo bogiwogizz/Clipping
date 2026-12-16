@@ -154,6 +154,100 @@ function roundToHundredths(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+function sanitizeTimestampBound(value: number | null | undefined, maxDuration: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return null;
+  }
+  return Math.max(0, Math.min(maxDuration, value));
+}
+
+function interpolateMissingChunkTimings(
+  entries: Array<{ rawText: string; trimmed: string; start: number | null; end: number | null }>,
+  safeDuration: number
+): Array<{ rawText: string; trimmed: string; start: number; end: number }> {
+  const resolved: Array<{ rawText: string; trimmed: string; start: number; end: number }> = [];
+  let idx = 0;
+
+  while (idx < entries.length) {
+    const entry = entries[idx];
+    const prevEnd = resolved.length > 0 ? resolved[resolved.length - 1].end : 0;
+
+    if (entry.start !== null && entry.end !== null && entry.end > entry.start) {
+      const start = Math.max(prevEnd, Math.min(safeDuration - 0.04, entry.start));
+      const end = Math.max(
+        Math.min(safeDuration, start + 0.06),
+        Math.min(safeDuration, entry.end)
+      );
+      resolved.push({
+        rawText: entry.rawText,
+        trimmed: entry.trimmed,
+        start,
+        end,
+      });
+      idx += 1;
+      continue;
+    }
+
+    // Found an entry with a missing start or missing/invalid end — gather contiguous un-anchored run
+    const runStartSec =
+      entry.start !== null
+        ? Math.max(prevEnd, Math.min(safeDuration - 0.04, entry.start))
+        : prevEnd;
+
+    let runEndIdx = idx;
+    let anchorEndSec: number | null =
+      entry.end !== null && entry.end > runStartSec ? Math.min(safeDuration, entry.end) : null;
+
+    if (anchorEndSec === null) {
+      while (runEndIdx + 1 < entries.length) {
+        const nextEntry = entries[runEndIdx + 1];
+        if (nextEntry.start !== null && nextEntry.start > runStartSec) {
+          anchorEndSec = Math.min(safeDuration, nextEntry.start);
+          break;
+        }
+        runEndIdx += 1;
+        if (nextEntry.end !== null && nextEntry.end > runStartSec) {
+          anchorEndSec = Math.min(safeDuration, nextEntry.end);
+          break;
+        }
+      }
+    }
+
+    const count = runEndIdx - idx + 1;
+    const fallbackEndSec = Math.min(safeDuration, runStartSec + 0.36 * count);
+    const effectiveEndSec =
+      anchorEndSec !== null
+        ? Math.max(Math.min(safeDuration, runStartSec + 0.06 * count), anchorEndSec)
+        : Math.max(Math.min(safeDuration, runStartSec + 0.06 * count), fallbackEndSec);
+
+    const runSlice = entries.slice(idx, runEndIdx + 1);
+    const weights = runSlice.map((item) => Math.max(1, item.trimmed.length));
+    const totalWeight = weights.reduce((acc, w) => acc + w, 0) || count;
+    const totalSpan = Math.max(0.06 * count, effectiveEndSec - runStartSec);
+
+    let cursor = runStartSec;
+    for (let r = 0; r < runSlice.length; r += 1) {
+      const share = (weights[r] / totalWeight) * totalSpan;
+      const wStart = Math.min(safeDuration - 0.04, cursor);
+      const wEnd =
+        r === runSlice.length - 1
+          ? Math.min(safeDuration, Math.max(wStart + 0.06, effectiveEndSec))
+          : Math.min(safeDuration, Math.max(wStart + 0.06, wStart + share));
+      resolved.push({
+        rawText: runSlice[r].rawText,
+        trimmed: runSlice[r].trimmed,
+        start: wStart,
+        end: wEnd,
+      });
+      cursor = wEnd;
+    }
+
+    idx = runEndIdx + 1;
+  }
+
+  return resolved;
+}
+
 /**
  * Converts raw Transformers.js Whisper word chunks (`return_timestamps: 'word'`)
  * into clean, monotonic, bounded Cutline `SubtitleWord[]` items.
@@ -172,8 +266,12 @@ export function normalizeWhisperChunksToWords(
     Number.isFinite(clipDurationSec) && clipDurationSec > 0 ? clipDurationSec : 30
   );
 
-  // Merge punctuation / contraction / continuation subwords cleanly into prior words
-  const merged: Array<{ text: string; start: number; end: number }> = [];
+  const sanitizedEntries: Array<{
+    rawText: string;
+    trimmed: string;
+    start: number | null;
+    end: number | null;
+  }> = [];
 
   for (let i = 0; i < chunks.length; i += 1) {
     const chunk = chunks[i];
@@ -189,54 +287,51 @@ export function normalizeWhisperChunksToWords(
     const rawStart = Array.isArray(chunk.timestamp) ? chunk.timestamp[0] : null;
     const rawEnd = Array.isArray(chunk.timestamp) ? chunk.timestamp[1] : null;
 
-    const nextStart = (() => {
-      for (let j = i + 1; j < chunks.length; j += 1) {
-        const candidate = chunks[j]?.timestamp?.[0];
-        if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-          return candidate;
-        }
-      }
-      return null;
-    })();
-
-    const prev = merged[merged.length - 1];
-    const start =
-      typeof rawStart === 'number' && Number.isFinite(rawStart)
-        ? Math.max(0, Math.min(safeDuration, rawStart))
-        : prev
-          ? prev.end
-          : 0;
-
-    let end: number;
-    if (typeof rawEnd === 'number' && Number.isFinite(rawEnd) && rawEnd > start) {
-      end = Math.min(safeDuration, rawEnd);
-    } else if (nextStart !== null && nextStart > start) {
-      end = Math.min(safeDuration, nextStart);
-    } else {
-      end = Math.min(safeDuration, start + 0.36);
+    const start = sanitizeTimestampBound(rawStart, safeDuration);
+    let end = sanitizeTimestampBound(rawEnd, safeDuration);
+    if (start !== null && end !== null && end <= start) {
+      end = null;
     }
 
-    const hasLeadingSpace = /^\s/.test(rawText);
-    const isCjk = CJK_RE.test(trimmed);
+    sanitizedEntries.push({ rawText, trimmed, start, end });
+  }
+
+  if (sanitizedEntries.length === 0) {
+    return [];
+  }
+
+  const timedEntries = interpolateMissingChunkTimings(sanitizedEntries, safeDuration);
+
+  // Merge punctuation / contraction / continuation subwords cleanly into prior words
+  const merged: Array<{ text: string; start: number; end: number }> = [];
+
+  for (let i = 0; i < timedEntries.length; i += 1) {
+    const entry = timedEntries[i];
+    const prev = merged[merged.length - 1];
+    const hasLeadingSpace = /^\s/.test(entry.rawText);
+    const isCjk = CJK_RE.test(entry.trimmed);
     const shouldAttachToPrev =
       Boolean(prev) &&
-      (PUNCTUATION_OR_CONTRACTION_RE.test(trimmed) ||
-        (!hasLeadingSpace && !isCjk && merged.length > 0 && !/[.!?]$/.test(prev.text)));
+      (PUNCTUATION_OR_CONTRACTION_RE.test(entry.trimmed) ||
+        (!hasLeadingSpace &&
+          !isCjk &&
+          merged.length > 0 &&
+          !/[,.;:!?—–-]$/.test(prev.text)));
 
     if (shouldAttachToPrev && prev) {
-      prev.text = `${prev.text}${trimmed}`;
-      prev.end = Math.max(prev.end, end);
+      prev.text = `${prev.text}${entry.trimmed}`;
+      prev.end = Math.max(prev.end, entry.end);
       continue;
     }
 
     // If Whisper returned multiple space-separated words inside one chunk, split proportionally
-    const subWords = trimmed.split(/\s+/).filter(Boolean);
+    const subWords = entry.trimmed.split(/\s+/).filter(Boolean);
     if (subWords.length > 1) {
-      const span = Math.max(0.08 * subWords.length, end - start);
+      const span = Math.max(0.08 * subWords.length, entry.end - entry.start);
       const step = span / subWords.length;
       for (let sIdx = 0; sIdx < subWords.length; sIdx += 1) {
-        const wStart = Math.min(safeDuration, start + sIdx * step);
-        const wEnd = Math.min(safeDuration, start + (sIdx + 1) * step);
+        const wStart = Math.min(safeDuration, entry.start + sIdx * step);
+        const wEnd = Math.min(safeDuration, entry.start + (sIdx + 1) * step);
         merged.push({
           text: subWords[sIdx],
           start: wStart,
@@ -245,30 +340,48 @@ export function normalizeWhisperChunksToWords(
       }
     } else {
       merged.push({
-        text: trimmed,
-        start,
-        end: Math.max(start + 0.08, end),
+        text: entry.trimmed,
+        start: entry.start,
+        end: Math.max(entry.start + 0.08, entry.end),
       });
     }
   }
 
   // Enforce strict monotonic, bounded, non-overlapping timestamps
+  const maxEnd = roundToHundredths(safeDuration);
   const result: SubtitleWord[] = [];
   for (let i = 0; i < merged.length; i += 1) {
     const item = merged[i];
     const prev = result[result.length - 1];
-    let start = Math.max(0, Math.min(safeDuration - 0.05, item.start));
-    if (prev && start < prev.end) {
-      start = Math.min(safeDuration - 0.05, prev.end);
+    const minStart = prev ? prev.end : 0;
+    const rawStart = Math.max(minStart, Math.min(Math.max(0, maxEnd - 0.02), item.start));
+    const start = roundToHundredths(rawStart);
+
+    if (start >= maxEnd - 0.01 || start < minStart) {
+      if (prev) {
+        prev.text = `${prev.text} ${item.text}`.trim();
+        prev.end = roundToHundredths(Math.max(prev.end, maxEnd));
+      }
+      continue;
     }
-    const minEnd = Math.min(safeDuration, start + 0.08);
-    const end = Math.max(minEnd, Math.min(safeDuration, item.end));
+
+    const minEnd = Math.min(maxEnd, start + 0.08);
+    let end = roundToHundredths(Math.max(minEnd, Math.min(maxEnd, item.end)));
+    if (end <= start) {
+      end = roundToHundredths(Math.min(maxEnd, start + 0.02));
+    }
+    if (end <= start) {
+      if (prev) {
+        prev.text = `${prev.text} ${item.text}`.trim();
+      }
+      continue;
+    }
 
     result.push({
-      id: `${idPrefix}-w-${i + 1}`,
+      id: `${idPrefix}-w-${result.length + 1}`,
       text: item.text,
-      start: roundToHundredths(start),
-      end: roundToHundredths(end),
+      start,
+      end,
     });
   }
 
@@ -286,6 +399,7 @@ export function sliceNormalizedWordsForClip(
   idPrefix: string
 ): SubtitleWord[] {
   const durationSec = Math.max(0.5, clipEndSec - clipStartSec);
+  const maxEnd = roundToHundredths(durationSec);
   const sliced: SubtitleWord[] = [];
 
   for (const word of allWords) {
@@ -299,20 +413,37 @@ export function sliceNormalizedWordsForClip(
       continue;
     }
 
-    const relStart = Math.max(0, Math.min(durationSec - 0.05, word.start - clipStartSec));
-    const relEnd = Math.max(
-      Math.min(durationSec, relStart + 0.08),
-      Math.min(durationSec, word.end - clipStartSec)
-    );
     const prev = sliced[sliced.length - 1];
-    const safeStart = prev && relStart < prev.end ? Math.min(durationSec - 0.05, prev.end) : relStart;
-    const safeEnd = Math.max(Math.min(durationSec, safeStart + 0.08), relEnd);
+    const minStart = prev ? prev.end : 0;
+    const rawRelStart = Math.max(minStart, word.start - clipStartSec);
+    const safeStart = roundToHundredths(Math.min(Math.max(0, maxEnd - 0.02), rawRelStart));
+
+    if (safeStart >= maxEnd - 0.01 || safeStart < minStart) {
+      if (prev) {
+        prev.text = `${prev.text} ${word.text}`.trim();
+        prev.end = roundToHundredths(Math.max(prev.end, maxEnd));
+      }
+      continue;
+    }
+
+    const minWordEnd = Math.min(maxEnd, safeStart + 0.08);
+    const rawRelEnd = Math.min(maxEnd, word.end - clipStartSec);
+    let safeEnd = roundToHundredths(Math.max(minWordEnd, rawRelEnd));
+    if (safeEnd <= safeStart) {
+      safeEnd = roundToHundredths(Math.min(maxEnd, safeStart + 0.02));
+    }
+    if (safeEnd <= safeStart) {
+      if (prev) {
+        prev.text = `${prev.text} ${word.text}`.trim();
+      }
+      continue;
+    }
 
     sliced.push({
       id: `${idPrefix}-w-${sliced.length + 1}`,
       text: word.text,
-      start: roundToHundredths(safeStart),
-      end: roundToHundredths(safeEnd),
+      start: safeStart,
+      end: safeEnd,
     });
   }
 

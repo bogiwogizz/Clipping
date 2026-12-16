@@ -402,16 +402,27 @@ export function applyCaptionSyncOffset(
   if (!Number.isFinite(offsetSec) || Math.abs(offsetSec) < 0.001) {
     return words;
   }
-  const maxDur = clipDurationSec !== undefined ? Math.max(1, clipDurationSec) : Infinity;
+  const maxDur =
+    clipDurationSec !== undefined && Number.isFinite(clipDurationSec)
+      ? Math.max(1, clipDurationSec)
+      : Infinity;
+  let prevEnd = 0;
 
   return words.map((w) => {
-    const duration = Math.max(0.08, w.end - w.start);
-    const nextStart = Math.max(0, Math.min(maxDur - 0.08, w.start + offsetSec));
+    const safeStart = Number.isFinite(w.start) ? w.start : prevEnd;
+    const safeEnd = Number.isFinite(w.end) && w.end > safeStart ? w.end : safeStart + 0.25;
+    const duration = Math.max(0.08, safeEnd - safeStart);
+    const shiftedStart = Math.max(0, safeStart + offsetSec);
+    const maxStartBound = Number.isFinite(maxDur) ? Math.max(0, maxDur - 0.08) : Infinity;
+    const nextStart = Math.max(prevEnd, Math.min(maxStartBound, shiftedStart));
     const nextEnd = Math.min(maxDur, Math.max(nextStart + 0.08, nextStart + duration));
+    const roundedStart = Math.round(nextStart * 100) / 100;
+    const roundedEnd = Math.round(nextEnd * 100) / 100;
+    prevEnd = roundedEnd;
     return {
       ...w,
-      start: Math.round(nextStart * 100) / 100,
-      end: Math.round(nextEnd * 100) / 100,
+      start: roundedStart,
+      end: roundedEnd,
     };
   });
 }

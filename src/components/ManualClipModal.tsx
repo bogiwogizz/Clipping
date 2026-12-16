@@ -99,6 +99,7 @@ export function ManualClipModal({
       const canListenAudio = Boolean(project.videoObjectUrl || project.youtubeVideoId);
       if (autoCaptions && canListenAudio) {
         let completed = 0;
+        const captionErrors: string[] = [];
         setStatusMessage(
           `Listening & syncing captions for 0/${validated.length} timing clips...`
         );
@@ -112,10 +113,8 @@ export function ManualClipModal({
                 endSec: item.endSec,
                 maxDurationSec: 90,
               });
-              if (slice) {
-                audioBase64 = slice.audioBase64;
-                audioMimeType = slice.audioMimeType;
-              }
+              audioBase64 = slice.audioBase64;
+              audioMimeType = slice.audioMimeType;
             }
 
             if (audioBase64 || project.youtubeVideoId) {
@@ -136,8 +135,12 @@ export function ManualClipModal({
                 captionSource: res.captionSource,
               };
             }
-          } catch {
-            // Keep clip editable even if a silent range has no spoken words
+          } catch (sliceErr: unknown) {
+            const msg =
+              sliceErr instanceof Error
+                ? sliceErr.message
+                : 'Unable to transcribe audio for this timing.';
+            captionErrors.push(`${item.title}: ${msg}`);
           } finally {
             completed += 1;
             setStatusMessage(
@@ -145,6 +148,14 @@ export function ManualClipModal({
             );
           }
         });
+
+        if (captionErrors.length > 0) {
+          throw new Error(
+            captionErrors.length === 1
+              ? captionErrors[0]
+              : `Auto-captioning failed on ${captionErrors.length}/${validated.length} clips: ${captionErrors[0]}`
+          );
+        }
       }
 
       const newClips = buildManualClipsFromRanges({

@@ -10,6 +10,7 @@ import type {
   WorkspaceTab,
 } from './types';
 import { deleteClipsFromState } from './utils/clipEngine';
+import { evictCachedAudioBuffer } from './utils/audioExtractor';
 import { hydrateClipViralMetadata, migrateV1StudioState } from './utils/viralMetadata';
 import { Sidebar } from './components/Sidebar';
 import { CreateView } from './components/CreateView';
@@ -128,6 +129,35 @@ export default function App() {
     };
   }, []);
 
+  const collectReferencedBlobUrls = (s: StudioAppState | null | undefined): Set<string> => {
+    const urls = new Set<string>();
+    if (!s) return urls;
+    for (const p of s.projects) if (p.videoObjectUrl) urls.add(p.videoObjectUrl);
+    for (const c of s.clips) if (c.videoObjectUrl) urls.add(c.videoObjectUrl);
+    for (const b of s.bulkQueue) if (b.videoObjectUrl) urls.add(b.videoObjectUrl);
+    return urls;
+  };
+
+  const revokeOrphanedBlobUrls = useCallback(
+    (
+      candidates: Array<string | undefined>,
+      currentState: StudioAppState,
+      undoSnapshot: StudioAppState | null
+    ) => {
+      const keep = collectReferencedBlobUrls(currentState);
+      for (const u of collectReferencedBlobUrls(undoSnapshot)) {
+        keep.add(u);
+      }
+      for (const url of candidates) {
+        if (url && url.startsWith('blob:') && !keep.has(url)) {
+          evictCachedAudioBuffer(url);
+          URL.revokeObjectURL(url);
+        }
+      }
+    },
+    []
+  );
+
   const latestStateRef = useRef(state);
   const dirtyPersistRef = useRef(false);
 
@@ -233,14 +263,23 @@ export default function App() {
       clipIds,
       activeClipId
     );
+    const prevUndoUrls = deletedUndo
+      ? [...collectReferencedBlobUrls(deletedUndo.prevState)]
+      : [];
     setState(nextState);
     setActiveClipId(nextActiveClipId);
+
+    if (prevUndoUrls.length > 0) {
+      revokeOrphanedBlobUrls(prevUndoUrls, nextState, prevState);
+    }
 
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     setDeletedUndo({ prevState, prevActiveClipId, label });
     undoTimerRef.current = window.setTimeout(() => {
+      const orphaned = [...collectReferencedBlobUrls(prevState)];
       setDeletedUndo(null);
       undoTimerRef.current = null;
+      revokeOrphanedBlobUrls(orphaned, latestStateRef.current, null);
     }, 7000);
   };
 
@@ -273,10 +312,19 @@ export default function App() {
   };
 
   const handleRemoveBulkItem = (id: string) => {
-    setState((prev) => ({
-      ...prev,
-      bulkQueue: prev.bulkQueue.filter((item) => item.id !== id),
-    }));
+    const removed = state.bulkQueue.find((item) => item.id === id);
+    const nextState: StudioAppState = {
+      ...state,
+      bulkQueue: state.bulkQueue.filter((item) => item.id !== id),
+    };
+    setState(nextState);
+    if (removed?.videoObjectUrl) {
+      revokeOrphanedBlobUrls(
+        [removed.videoObjectUrl],
+        nextState,
+        deletedUndo?.prevState ?? null
+      );
+    }
   };
 
   const handleBatchItemCompleted = (
@@ -485,7 +533,15 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setDeletedUndo(null)}
+            onClick={() => {
+              if (undoTimerRef.current) {
+                window.clearTimeout(undoTimerRef.current);
+                undoTimerRef.current = null;
+              }
+              const orphaned = [...collectReferencedBlobUrls(deletedUndo.prevState)];
+              setDeletedUndo(null);
+              revokeOrphanedBlobUrls(orphaned, latestStateRef.current, null);
+            }}
             aria-label="Dismiss delete notice"
             className="text-white/60 hover:text-white transition-colors"
           >

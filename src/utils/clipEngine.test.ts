@@ -14,6 +14,8 @@ import {
   getActiveSubtitleWindow,
   getWeekDates,
   groupPostsByDate,
+  isValidIsoDate,
+  isValidTime24,
   isValidVideoUrl,
   normalizeVideoUrl,
   parseBulkUrls,
@@ -279,5 +281,23 @@ test('deleteClipsFromState removes clips, syncs project clipCount, cleans schedu
   assert.equal(deleteAll.nextActiveClipId, '');
   assert.equal(deleteAll.nextState.projects[0].clipCount, 0);
   assert.equal(deleteAll.nextState.scheduledPosts.length, 0);
+});
+
+test('isValidIsoDate, isValidTime24, and getWeekDates reject or safely recover from invalid calendar dates', () => {
+  assert.equal(isValidIsoDate('2026-12-03'), true);
+  assert.equal(isValidIsoDate('2024-02-29'), true);
+  assert.equal(isValidIsoDate('2026-02-29'), false);
+  assert.equal(isValidIsoDate('2026-02-31'), false);
+  assert.equal(isValidIsoDate('2026-13-01'), false);
+  assert.equal(isValidIsoDate('invalid'), false);
+
+  assert.equal(isValidTime24('00:00'), true);
+  assert.equal(isValidTime24('23:59'), true);
+  assert.equal(isValidTime24('24:00'), false);
+  assert.equal(isValidTime24('18:60'), false);
+
+  const fallbackWeek = getWeekDates('2026-02-31');
+  assert.equal(fallbackWeek.length, 7);
+  assert.equal(fallbackWeek[0].isoDate, '2026-11-30');
 });
 

@@ -74,34 +74,49 @@ export function BulkUploadView({
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
     const newItems: BulkQueueItem[] = [];
+    const failedNames: string[] = [];
 
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i];
       const videoObjectUrl = URL.createObjectURL(file);
-      const extracted = await extractVideoKeyframes(file, 3);
-      newItems.push({
-        id: `bulk-file-${Date.now()}-${i}`,
-        title: file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '),
-        sourcePlatform: 'upload',
-        fileName: file.name,
-        fileSizeBytes: file.size,
-        videoObjectUrl,
-        durationSec: extracted.durationSec,
-        targetClips,
-        minLengthSec: 25,
-        maxLengthSec: 55,
-        editIntensity,
-        captionStyle,
-        status: 'queued',
-        progress: 0,
-        generatedClipIds: [],
-        addedAt: new Date().toISOString(),
-        keyframes: extracted.keyframes,
-      });
+      try {
+        const extracted = await extractVideoKeyframes(file, 3);
+        newItems.push({
+          id: `bulk-file-${Date.now()}-${i}`,
+          title: file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '),
+          sourcePlatform: 'upload',
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          videoObjectUrl,
+          durationSec: extracted.durationSec,
+          targetClips,
+          minLengthSec: 25,
+          maxLengthSec: 55,
+          editIntensity,
+          captionStyle,
+          status: 'queued',
+          progress: 0,
+          generatedClipIds: [],
+          addedAt: new Date().toISOString(),
+          keyframes: extracted.keyframes,
+        });
+      } catch {
+        URL.revokeObjectURL(videoObjectUrl);
+        failedNames.push(file.name);
+      }
     }
 
-    onAddItems(newItems);
-    setBatchFeedback(`Added ${newItems.length} video ${newItems.length === 1 ? 'file' : 'files'} to the batch queue.`);
+    if (newItems.length > 0) {
+      onAddItems(newItems);
+      setBatchFeedback(
+        `Added ${newItems.length} video ${newItems.length === 1 ? 'file' : 'files'} to the batch queue.`
+      );
+    }
+    if (failedNames.length > 0) {
+      setUrlError(
+        `Unable to read video metadata from ${failedNames.join(', ')}. Make sure the file is a valid MP4, MOV, or WebM video.`
+      );
+    }
   };
 
   const handleAddBulkUrls = (e: React.FormEvent) => {

@@ -97,6 +97,52 @@ describe('normalizeWhisperChunksToWords', () => {
     assert.ok(words[2].end <= 5.0);
     assert.ok(words[2].end > words[2].start);
   });
+
+  it('interpolates consecutive null/NaN word timestamps proportionally and keeps comma-ended words separated', () => {
+    const words = normalizeWhisperChunksToWords(
+      [
+        { text: ' One,', timestamp: [0.2, 0.5] },
+        { text: 'two', timestamp: [null, null] },
+        { text: ' three', timestamp: [Number.NaN, Number.NaN] },
+        { text: ' four', timestamp: [1.4, 1.8] },
+      ],
+      'clip-4',
+      4.0
+    );
+
+    assert.equal(words.length, 4);
+    assert.deepEqual(
+      words.map((w) => w.text),
+      ['One,', 'two', 'three', 'four']
+    );
+    assert.ok(words[1].start >= 0.5 && words[1].end > words[1].start);
+    assert.ok(words[2].start >= words[1].end && words[2].end <= 1.4);
+    assert.equal(words[3].start, 1.4);
+  });
+
+  it('never pulls start backward or emits zero-duration words when tail-packed near clip end', () => {
+    const words = normalizeWhisperChunksToWords(
+      [
+        { text: ' One', timestamp: [0.85, 0.98] },
+        { text: ' two', timestamp: [0.97, 1.02] },
+        { text: ' three', timestamp: [1.01, 1.05] },
+      ],
+      'clip-tail',
+      1.0
+    );
+
+    assert.ok(words.length >= 2);
+    for (let i = 0; i < words.length; i += 1) {
+      assert.ok(words[i].end > words[i].start, `word ${i} should have positive duration`);
+      assert.ok(words[i].end <= 1.0, `word ${i} end should stay within clip duration`);
+      if (i > 0) {
+        assert.ok(
+          words[i].start >= words[i - 1].end,
+          `word ${i} start (${words[i].start}) must not overlap prev end (${words[i - 1].end})`
+        );
+      }
+    }
+  });
 });
 
 describe('sliceNormalizedWordsForClip', () => {

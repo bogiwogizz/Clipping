@@ -47,6 +47,7 @@ interface FullscreenReviewModalProps {
   isCropMode: boolean;
   ytPlayStartSec: number;
   captionSyncOffsetSec: number;
+  animationPreviewNonce?: number;
   activeWindow: { words: SubtitleWord[]; activeWordId: string | null };
   colorGrade: ColorGrade;
   motion: MotionTransform;
@@ -79,6 +80,7 @@ export function FullscreenReviewModal({
   isCropMode,
   ytPlayStartSec,
   captionSyncOffsetSec,
+  animationPreviewNonce = 0,
   activeWindow,
   colorGrade,
   motion,
@@ -103,6 +105,7 @@ export function FullscreenReviewModal({
   const modalRootRef = useRef<HTMLDivElement | null>(null);
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubCleanupRef = useRef<(() => void) | null>(null);
+  const ytHandshakeTimerRef = useRef<number | null>(null);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
 
   const normalizedCrop = normalizeCropRect(clip.crop ?? DEFAULT_CROP_RECT);
@@ -124,6 +127,10 @@ export function FullscreenReviewModal({
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       scrubCleanupRef.current?.();
       scrubCleanupRef.current = null;
+      if (ytHandshakeTimerRef.current !== null) {
+        window.clearTimeout(ytHandshakeTimerRef.current);
+        ytHandshakeTimerRef.current = null;
+      }
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
       }
@@ -137,10 +144,11 @@ export function FullscreenReviewModal({
     vid.muted = Boolean(clip.audioMuted);
     const gainDb = clip.audioGainDb ?? 0;
     vid.volume = Math.max(0, Math.min(1, Math.pow(10, gainDb / 20) * 0.8));
+    vid.playbackRate = Math.max(0.25, Math.min(4, playbackRate));
     const target = clip.sourceStartSec + currentTime;
 
     const applySeekAndPlay = () => {
-      if (Math.abs(vid.currentTime - target) > 0.06) {
+      if (Number.isFinite(target) && Math.abs(vid.currentTime - target) > 0.06) {
         try {
           vid.currentTime = target;
         } catch {
@@ -161,7 +169,7 @@ export function FullscreenReviewModal({
     return () => {
       vid.removeEventListener('loadedmetadata', applySeekAndPlay);
     };
-  }, [clip.id, clip.videoObjectUrl]);
+  }, [clip.id, clip.videoObjectUrl, clip.audioMuted, clip.audioGainDb, playbackRate]);
 
   const handleToggleNativeFullscreen = async () => {
     try {
@@ -378,7 +386,10 @@ export function FullscreenReviewModal({
                       );
                     };
                     sendHandshake();
-                    window.setTimeout(sendHandshake, 450);
+                    if (ytHandshakeTimerRef.current !== null) {
+                      window.clearTimeout(ytHandshakeTimerRef.current);
+                    }
+                    ytHandshakeTimerRef.current = window.setTimeout(sendHandshake, 450);
                   }}
                   src={`https://www.youtube.com/embed/${clip.youtubeVideoId}?start=${ytPlayStartSec}&end=${Math.ceil(
                     clip.sourceEndSec
@@ -481,6 +492,7 @@ export function FullscreenReviewModal({
               activeWordId={activeWindow.activeWordId}
               styleId={clip.captionStyle}
               animationId={clip.captionAnimation}
+              animationPreviewNonce={animationPreviewNonce}
               customFontFamily={clip.captionFontFamily}
               positionY={clip.captionPositionY}
               mode="fullscreen"

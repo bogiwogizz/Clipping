@@ -10,7 +10,26 @@ import {
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
+function configureOnnxWasmRuntime(): void {
+  const hasSharedArrayBuffer = typeof SharedArrayBuffer !== 'undefined';
+  const crossOriginIsolated = Boolean(
+    (self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated
+  );
+  const supportsMultiThreadWasm = crossOriginIsolated && hasSharedArrayBuffer;
+
+  const onnxEnv = env.backends?.onnx;
+  if (onnxEnv?.wasm) {
+    onnxEnv.wasm.numThreads = supportsMultiThreadWasm
+      ? Math.min(4, Math.max(1, self.navigator?.hardwareConcurrency || 2))
+      : 1;
+    onnxEnv.wasm.proxy = false;
+  }
+}
+
+configureOnnxWasmRuntime();
+
 type WhisperBackend = 'webgpu' | 'wasm';
+type WorkerProgressPhase = 'extracting-audio' | 'loading-model' | 'transcribing' | 'aligning';
 
 interface TranscribeRequestMessage {
   type: 'transcribe';
@@ -24,7 +43,7 @@ type WorkerOutMessage =
   | {
       type: 'progress';
       requestId: string;
-      phase: 'loading-model' | 'transcribing';
+      phase: WorkerProgressPhase;
       progressPercent: number;
       backend: WhisperBackend;
       detail: string;
@@ -54,6 +73,13 @@ type AsrPipelineFn = (
 let cachedPipeline: AsrPipelineFn | null = null;
 let cachedModelId: string | null = null;
 let cachedBackend: WhisperBackend | null = null;
+let activeRequestId: string | null = null;
+
+function resetCachedPipeline(): void {
+  cachedPipeline = null;
+  cachedModelId = null;
+  cachedBackend = null;
+}
 
 async function isWebGpuAvailable(): Promise<boolean> {
   try {
@@ -72,6 +98,37 @@ function post(msg: WorkerOutMessage): void {
   self.postMessage(msg);
 }
 
+self.addEventListener('error', (event: ErrorEvent) => {
+  if (!activeRequestId) return;
+  const reqId = activeRequestId;
+  activeRequestId = null;
+  resetCachedPipeline();
+  post({
+    type: 'error',
+    requestId: reqId,
+    message: event.message || 'Browser Whisper worker encountered an internal runtime error.',
+  });
+});
+
+self.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
+  if (!activeRequestId) return;
+  const reqId = activeRequestId;
+  activeRequestId = null;
+  resetCachedPipeline();
+  const reason = event.reason;
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === 'string' && reason.trim()
+        ? reason
+        : 'Browser Whisper encountered an unhandled worker rejection.';
+  post({
+    type: 'error',
+    requestId: reqId,
+    message,
+  });
+});
+
 async function loadWhisperPipeline(
   modelSize: WhisperModelSize,
   requestId: string,
@@ -82,6 +139,8 @@ async function loadWhisperPipeline(
   if (cachedPipeline && cachedModelId === spec.hfModelId && cachedBackend) {
     return { transcriber: cachedPipeline, backend: cachedBackend };
   }
+
+  configureOnnxWasmRuntime();
 
   const fileProgress: Record<string, { loaded: number; total: number; progress: number }> = {};
 
@@ -137,6 +196,7 @@ async function loadWhisperPipeline(
   };
 
   const createForBackend = async (backend: WhisperBackend): Promise<AsrPipelineFn> => {
+    configureOnnxWasmRuntime();
     const dtype =
       backend === 'webgpu'
         ? {
@@ -177,7 +237,7 @@ async function loadWhisperPipeline(
         phase: 'loading-model',
         progressPercent: 5,
         backend: 'wasm',
-        detail: `Switching ${spec.label} to WebAssembly fallback...`,
+        detail: `Switching ${spec.label} to single-thread WebAssembly fallback...`,
       });
       const transcriber = await createForBackend('wasm');
       cachedPipeline = transcriber;
@@ -195,8 +255,13 @@ self.addEventListener('message', async (event: MessageEvent<TranscribeRequestMes
 
   const { requestId, audio, modelSize, languageCode } = data;
   const spec = getWhisperModelSpec(modelSize);
+  activeRequestId = requestId;
 
   try {
+    if (!(audio instanceof Float32Array) || audio.length < 1600) {
+      throw new Error('Audio buffer is too short or invalid for local Whisper transcription.');
+    }
+
     const hasGpu = await isWebGpuAvailable();
     const preferredBackend: WhisperBackend = hasGpu ? 'webgpu' : 'wasm';
     const { transcriber, backend } = await loadWhisperPipeline(
@@ -209,7 +274,7 @@ self.addEventListener('message', async (event: MessageEvent<TranscribeRequestMes
       type: 'progress',
       requestId,
       phase: 'transcribing',
-      progressPercent: 100,
+      progressPercent: 72,
       backend,
       detail: `Transcribing speech locally with ${spec.label} (${backend === 'webgpu' ? 'WebGPU' : 'WASM'})...`,
     });
@@ -238,6 +303,19 @@ self.addEventListener('message', async (event: MessageEvent<TranscribeRequestMes
       : [];
 
     post({
+      type: 'progress',
+      requestId,
+      phase: 'aligning',
+      progressPercent: 94,
+      backend,
+      detail: `Aligning word timestamps (${chunks.length} tokens)...`,
+    });
+
+    if (activeRequestId === requestId) {
+      activeRequestId = null;
+    }
+
+    post({
       type: 'result',
       requestId,
       text: String(output?.text ?? '').trim(),
@@ -246,6 +324,10 @@ self.addEventListener('message', async (event: MessageEvent<TranscribeRequestMes
       modelSize,
     });
   } catch (err: unknown) {
+    if (activeRequestId === requestId) {
+      activeRequestId = null;
+    }
+    resetCachedPipeline();
     const rawMsg =
       err instanceof Error
         ? err.message

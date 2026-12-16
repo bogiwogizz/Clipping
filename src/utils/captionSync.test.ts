@@ -247,3 +247,17 @@ test('computeAudioEnergyEnvelope and autoAlignWordsToAudioEnvelope snap shifted 
     `Expected aligned start ~1.6s, got ${aligned.words[0].start}`
   );
 });
+
+test('applyCaptionSyncOffset stays monotonic and non-overlapping when clamped near 0 or duration', () => {
+  const words = [
+    { id: 'a', text: 'First', start: 0.1, end: 0.35 },
+    { id: 'b', text: 'second', start: 0.4, end: 0.7 },
+    { id: 'c', text: 'third', start: 0.75, end: 1.0 },
+  ];
+  const clampedStart = applyCaptionSyncOffset(words, -0.8, 2.0);
+  for (let i = 1; i < clampedStart.length; i += 1) {
+    assert.ok(clampedStart[i].start >= clampedStart[i - 1].end);
+    assert.ok(clampedStart[i].end > clampedStart[i].start);
+  }
+  assert.ok(clampedStart[clampedStart.length - 1].end <= 2.0);
+});

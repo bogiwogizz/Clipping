@@ -352,13 +352,34 @@ export function groupPostsByDate(
   return grouped;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_24_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export function isValidIsoDate(isoDate: string): boolean {
+  if (typeof isoDate !== 'string' || !ISO_DATE_RE.test(isoDate)) return false;
+  const [y, m, d] = isoDate.split('-').map((n) => Number(n));
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  return (
+    parsed.getUTCFullYear() === y &&
+    parsed.getUTCMonth() === m - 1 &&
+    parsed.getUTCDate() === d
+  );
+}
+
+export function isValidTime24(timeStr: string): boolean {
+  return typeof timeStr === 'string' && TIME_24_RE.test(timeStr.trim());
+}
+
 export function getWeekDates(anchorIsoDate: string): Array<{
   isoDate: string;
   dayShort: string;
   dayNumber: number;
   monthShort: string;
 }> {
-  const base = new Date(`${anchorIsoDate}T12:00:00`);
+  const safeAnchor = isValidIsoDate(anchorIsoDate) ? anchorIsoDate : '2026-12-03';
+  const base = new Date(`${safeAnchor}T12:00:00`);
   const day = base.getDay(); // 0=Sun..6=Sat
   const diffToMonday = day === 0 ? -6 : 1 - day;
   const monday = new Date(base);

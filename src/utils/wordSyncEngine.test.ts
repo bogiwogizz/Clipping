@@ -4,6 +4,7 @@ import type { SubtitleWord } from '../types';
 import {
   MIN_WORD_DURATION_SEC,
   moveWordBlock,
+  normalizeClipWords,
   nudgeWordTiming,
   resizeWordEdge,
   shiftWordsFromIndex,
@@ -112,4 +113,22 @@ test('shiftWordsFromIndex respects clipDurationSec upper bound', () => {
   const shifted = shiftWordsFromIndex(BASE_WORDS, 'w3', 5.0, 4.0);
   assert.equal(shifted[3].end, 4.0);
   assert.equal(shifted[2].start, 2.8);
+});
+
+test('normalizeClipWords repairs NaN/inverted/overlapping words and drops trimmed words when requested', () => {
+  const dirty: SubtitleWord[] = [
+    { id: 'x1', text: 'Hello', start: -0.5, end: Number.NaN },
+    { id: 'x2', text: 'broken', start: Number.NaN, end: 0.1 },
+    { id: 'x3', text: 'world', start: 0.2, end: 9.5 },
+    { id: 'x4', text: 'after', start: 4.5, end: 5.0 },
+  ];
+
+  const repaired = normalizeClipWords(dirty, 3.0, { dropBeyondDuration: true });
+  assert.equal(repaired.length, 3);
+  assert.equal(repaired[0].start, 0);
+  for (let i = 1; i < repaired.length; i += 1) {
+    assert.ok(repaired[i].start >= repaired[i - 1].end);
+    assert.ok(repaired[i].end > repaired[i].start);
+    assert.ok(repaired[i].end <= 3.0);
+  }
 });

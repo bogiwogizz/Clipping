@@ -53,6 +53,7 @@ export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React
 
     const isViralSprint = resolved.preset.id === 'viral-sprint';
     const chunkKey = `${words[0]?.id ?? 'chunk'}-${animationPreset.id}-${animationPreviewNonce}`;
+    const safePosY = Number.isFinite(positionY) ? Math.max(8, Math.min(92, positionY)) : 72;
 
     return (
       <div
@@ -63,7 +64,7 @@ export const CaptionPreviewOverlay: React.FC<CaptionPreviewOverlayProps> = React
         className={`pointer-events-none absolute flex justify-center text-center ${
           mode === 'fullscreen' ? 'inset-x-6' : 'inset-x-3'
         }`}
-        style={{ top: `${positionY}%`, transform: 'translateY(-50%)' }}
+        style={{ top: `${safePosY}%`, transform: 'translateY(-50%)' }}
       >
         <p
           key={animationPreset.containerClass ? chunkKey : 'static-chunk'}

@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { encodePcm16Wav, resampleMonoPcm, uint8ArrayToBase64 } from './audioExtractor';
+import {
+  encodePcm16Wav,
+  parsePcm16WavToMono16k,
+  resampleMonoPcm,
+  uint8ArrayToBase64,
+} from './audioExtractor';
 
 test('resampleMonoPcm downsamples audio cleanly and preserves endpoints', () => {
   const input = new Float32Array([0, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25]);
@@ -31,4 +36,21 @@ test('encodePcm16Wav writes a valid RIFF WAVE 16-bit mono PCM buffer', () => {
 
   const b64 = uint8ArrayToBase64(wav);
   assert.equal(b64.startsWith('UklGR'), true); // "RIFF" in base64
+});
+
+test('parsePcm16WavToMono16k resamples to 16kHz mono Float32Array and rejects silent or invalid WAV', () => {
+  const wav32k = encodePcm16Wav(new Float32Array([0.2, 0.4, -0.4, -0.2, 0.3, 0.1]), 32000);
+  const parsed = parsePcm16WavToMono16k(wav32k);
+  assert.equal(parsed.sampleRate, 16000);
+  assert.equal(parsed.pcm16k instanceof Float32Array, true);
+  assert.equal(parsed.pcm16k.length, 3);
+
+  const silentWav = encodePcm16Wav(new Float32Array(1600), 16000);
+  assert.throws(() => parsePcm16WavToMono16k(silentWav), /silence|audible/i);
+
+  assert.throws(() => parsePcm16WavToMono16k(new Uint8Array(12)), /empty|truncated/i);
+
+  const badHeader = new Uint8Array(64);
+  badHeader[0] = 65;
+  assert.throws(() => parsePcm16WavToMono16k(badHeader), /unrecognized/i);
 });

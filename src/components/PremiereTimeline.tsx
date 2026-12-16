@@ -176,21 +176,27 @@ export const PremiereTimeline = memo(function PremiereTimeline({
     };
   }, [dragState]);
 
-  // Build grouped caption blocks (4 words per visual block) for T1 track
+  // Build grouped caption blocks (4 words per visual block) for T1 track, aligned by captionSyncOffsetSec
   const captionBlocks = useMemo(() => {
+    const offset = Number.isFinite(clip.captionSyncOffsetSec)
+      ? (clip.captionSyncOffsetSec as number)
+      : 0;
     const blocks: Array<{ id: string; text: string; start: number; end: number }> = [];
     for (let i = 0; i < clip.words.length; i += 4) {
       const slice = clip.words.slice(i, i + 4);
       if (slice.length === 0) continue;
+      const start = Math.max(0, Math.min(duration - 0.1, slice[0].start + offset));
+      const rawEnd = slice[slice.length - 1].end + offset;
+      const end = Math.max(start + 0.2, Math.min(duration, Math.max(rawEnd, start + 0.6)));
       blocks.push({
         id: slice[0].id,
         text: slice.map((w) => w.text).join(' '),
-        start: slice[0].start,
-        end: Math.max(slice[slice.length - 1].end, slice[0].start + 0.6),
+        start,
+        end,
       });
     }
     return blocks;
-  }, [clip.words]);
+  }, [clip.words, clip.captionSyncOffsetSec, duration]);
 
   // Ruler ticks
   const rulerTicks = useMemo(() => {
@@ -715,7 +721,7 @@ export const PremiereTimeline = memo(function PremiereTimeline({
                     <button
                       key={blk.id}
                       type="button"
-                      onClick={() => onSeek(blk.start + 0.05)}
+                      onClick={() => onSeek(Math.max(0, Math.min(duration, blk.start + 0.05)))}
                       title={blk.text}
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                       className="absolute top-1 bottom-1 rounded border border-[#EA580C]/35 bg-[#FFF7ED] px-1.5 text-left text-[10px] font-medium text-[#9A3412] truncate hover:border-[#EA580C]"

@@ -84,8 +84,10 @@ import {
   extractAudioTrackBase64,
   extractMonoPcmFromBlob,
   extractMonoPcmFromObjectUrl,
+  extractMonoPcmFromUrl,
   extractSpeechEnvelopeFromObjectUrl,
 } from '../utils/audioExtractor';
+import { normalizeClipWords } from '../utils/wordSyncEngine';
 import { extractVideoKeyframes } from '../utils/videoFrameExtractor';
 import {
   formatFullSocialPost,
@@ -201,6 +203,7 @@ export function StudioView({
   const [captionStage, setCaptionStage] = useState<string | null>(null);
   const [autoCaptionStatus, setAutoCaptionStatus] = useState<string | null>(null);
   const [autoCaptionError, setAutoCaptionError] = useState<string | null>(null);
+  const [whisperFallbackReady, setWhisperFallbackReady] = useState(false);
   const [captionEngine, setCaptionEngine] = useState<CaptionEngineId>(() =>
     loadPreferredCaptionEngine()
   );
@@ -209,6 +212,7 @@ export function StudioView({
   );
   const [whisperProgress, setWhisperProgress] = useState<BrowserWhisperProgress | null>(null);
   const whisperAbortRef = useRef<AbortController | null>(null);
+  const lastCaptionAudioFileRef = useRef<{ clipId: string; file: File } | null>(null);
 
   useEffect(() => {
     const syncPrefs = () => {
@@ -279,6 +283,8 @@ export function StudioView({
   const timelineDeckRef = useRef<HTMLDivElement | null>(null);
   const prevSfxTimeRef = useRef<number>(0);
   const sfxFlashTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const ytHandshakeTimerRef = useRef<number | null>(null);
   const shortcutHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   const latestClipRef = useRef<HighlightClip | null>(activeClip);
   latestClipRef.current = activeClip;
@@ -306,12 +312,21 @@ export function StudioView({
     setYtPlayStartSec(0);
     setEditingWordId(null);
     setExportNotice(null);
+    setIsAutoCaptioning(false);
     setCaptionStage(null);
     setAutoCaptionStatus(null);
     setAutoCaptionError(null);
+    setWhisperFallbackReady(false);
     setWhisperProgress(null);
-    whisperAbortRef.current?.abort();
-    whisperAbortRef.current = null;
+    if (whisperAbortRef.current) {
+      whisperAbortRef.current.abort();
+      whisperAbortRef.current = null;
+      cancelBrowserWhisperTranscription();
+    }
+    if (ytHandshakeTimerRef.current !== null) {
+      window.clearTimeout(ytHandshakeTimerRef.current);
+      ytHandshakeTimerRef.current = null;
+    }
     setSelectedSegmentId(null);
     setUndoStack([]);
     setRedoStack([]);
@@ -365,6 +380,17 @@ export function StudioView({
     return () => {
       if (sfxFlashTimerRef.current) {
         window.clearTimeout(sfxFlashTimerRef.current);
+      }
+      if (copiedTimerRef.current) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      if (ytHandshakeTimerRef.current) {
+        window.clearTimeout(ytHandshakeTimerRef.current);
+      }
+      if (whisperAbortRef.current) {
+        whisperAbortRef.current.abort();
+        whisperAbortRef.current = null;
+        cancelBrowserWhisperTranscription();
       }
     };
   }, []);
@@ -627,9 +653,13 @@ export function StudioView({
     vid.muted = Boolean(activeClip.audioMuted);
     const gainDb = activeClip.audioGainDb ?? 0;
     vid.volume = Math.max(0, Math.min(1, Math.pow(10, gainDb / 20) * 0.8));
+    vid.playbackRate = Math.max(0.25, Math.min(4, playbackRate));
 
-    const targetVideoTime = activeClip.sourceStartSec + currentTime;
+    const targetVideoTime =
+      (Number.isFinite(activeClip.sourceStartSec) ? activeClip.sourceStartSec : 0) +
+      (Number.isFinite(currentTime) ? currentTime : 0);
     const syncVideo = () => {
+      if (!Number.isFinite(targetVideoTime)) return;
       if (isPlaying) {
         if (vid.paused) {
           if (Math.abs(vid.currentTime - targetVideoTime) > 0.06) {
@@ -664,7 +694,16 @@ export function StudioView({
     return () => {
       vid.removeEventListener('loadedmetadata', syncVideo);
     };
-  }, [isPlaying, isFullscreen, activeClip?.videoObjectUrl, activeClip?.audioMuted, activeClip?.audioGainDb, activeClip?.sourceStartSec]);
+  }, [
+    isPlaying,
+    isFullscreen,
+    playbackRate,
+    activeClip?.id,
+    activeClip?.videoObjectUrl,
+    activeClip?.audioMuted,
+    activeClip?.audioGainDb,
+    activeClip?.sourceStartSec,
+  ]);
 
   // Global Premiere Pro keyboard shortcuts
   useEffect(() => {
@@ -718,13 +757,20 @@ export function StudioView({
       : activeClip.segments[0]?.id ?? null;
 
   const seekToTime = (nextTimeSec: number) => {
-    const clamped = Math.max(0, Math.min(activeClip.durationSec, nextTimeSec));
+    const safeTarget = Number.isFinite(nextTimeSec) ? nextTimeSec : 0;
+    const safeDuration = Number.isFinite(activeClip.durationSec)
+      ? Math.max(0, activeClip.durationSec)
+      : 0;
+    const safeSourceStart = Number.isFinite(activeClip.sourceStartSec)
+      ? Math.max(0, activeClip.sourceStartSec)
+      : 0;
+    const clamped = Math.max(0, Math.min(safeDuration, safeTarget));
     setCurrentTime(clamped);
     prevSfxTimeRef.current = clamped;
-    if (activeClip.videoObjectUrl && videoRef.current) {
-      videoRef.current.currentTime = activeClip.sourceStartSec + clamped;
-    } else if (activeClip.youtubeVideoId && isPlaying) {
-      const absTarget = activeClip.sourceStartSec + clamped;
+    const absTarget = safeSourceStart + clamped;
+    if (activeClip.videoObjectUrl && videoRef.current && Number.isFinite(absTarget)) {
+      videoRef.current.currentTime = absTarget;
+    } else if (activeClip.youtubeVideoId && isPlaying && Number.isFinite(absTarget)) {
       ytTelemetryRef.current.anchorYtTimeSec = absTarget;
       ytTelemetryRef.current.anchorPerfMs = performance.now();
       ytIframeRef.current?.contentWindow?.postMessage(
@@ -828,6 +874,7 @@ export function StudioView({
     nextTimeSec: number,
     ripple: boolean
   ) => {
+    let clampedDuration = activeClip.durationSec;
     onUpdateClip(activeClip.id, (clip) => {
       const result = trimSegmentEdge(
         clip.segments,
@@ -837,13 +884,29 @@ export function StudioView({
         ripple,
         1
       );
+      clampedDuration = result.totalDurationSec;
       return {
         ...clip,
         segments: result.segments,
         durationSec: result.totalDurationSec,
         sourceEndSec: clip.sourceStartSec + result.totalDurationSec,
+        words: normalizeClipWords(clip.words, result.totalDurationSec, {
+          dropBeyondDuration: true,
+        }),
+        soundEffects: (clip.soundEffects ?? []).filter(
+          (cue) => cue.timestampSec <= result.totalDurationSec + 0.05
+        ),
+        textOverlays: (clip.textOverlays ?? [])
+          .filter((ov) => ov.startSec < result.totalDurationSec)
+          .map((ov) => ({
+            ...ov,
+            endSec: Math.min(result.totalDurationSec, ov.endSec),
+          })),
       };
     });
+    if (currentTime > clampedDuration) {
+      setCurrentTime(Math.max(0, clampedDuration - 0.1));
+    }
   };
 
   const handleUpdateWordsLive = (nextWords: SubtitleWord[]) => {
@@ -947,6 +1010,18 @@ export function StudioView({
       segments: result.segments,
       durationSec: result.totalDurationSec,
       sourceEndSec: clip.sourceStartSec + result.totalDurationSec,
+      words: normalizeClipWords(clip.words, result.totalDurationSec, {
+        dropBeyondDuration: true,
+      }),
+      soundEffects: (clip.soundEffects ?? []).filter(
+        (cue) => cue.timestampSec <= result.totalDurationSec + 0.05
+      ),
+      textOverlays: (clip.textOverlays ?? [])
+        .filter((ov) => ov.startSec < result.totalDurationSec)
+        .map((ov) => ({
+          ...ov,
+          endSec: Math.min(result.totalDurationSec, ov.endSec),
+        })),
     }));
     setSelectedSegmentId(result.segments[0]?.id ?? null);
     if (currentTime > result.totalDurationSec) {
@@ -1032,12 +1107,32 @@ export function StudioView({
       durationSec: result.totalDurationSec,
       sourceStartSec: clip.sourceStartSec + inSec,
       sourceEndSec: clip.sourceStartSec + inSec + result.totalDurationSec,
-      words: clip.words
-        .filter((w) => w.end > inSec && w.start < outSec)
-        .map((w) => ({
-          ...w,
-          start: Math.max(0, Math.round((w.start - inSec) * 100) / 100),
-          end: Math.min(result.totalDurationSec, Math.round((w.end - inSec) * 100) / 100),
+      words: normalizeClipWords(
+        clip.words
+          .filter((w) => w.end > inSec && w.start < outSec)
+          .map((w) => ({
+            ...w,
+            start: Math.max(0, Math.round((w.start - inSec) * 100) / 100),
+            end: Math.min(result.totalDurationSec, Math.round((w.end - inSec) * 100) / 100),
+          })),
+        result.totalDurationSec,
+        { dropBeyondDuration: true }
+      ),
+      soundEffects: (clip.soundEffects ?? [])
+        .filter((cue) => cue.timestampSec >= inSec - 0.05 && cue.timestampSec <= outSec + 0.05)
+        .map((cue) => ({
+          ...cue,
+          timestampSec: Math.max(
+            0,
+            Math.min(result.totalDurationSec, Math.round((cue.timestampSec - inSec) * 100) / 100)
+          ),
+        })),
+      textOverlays: (clip.textOverlays ?? [])
+        .filter((ov) => ov.endSec > inSec && ov.startSec < outSec)
+        .map((ov) => ({
+          ...ov,
+          startSec: Math.max(0, Math.round((ov.startSec - inSec) * 10) / 10),
+          endSec: Math.min(result.totalDurationSec, Math.round((ov.endSec - inSec) * 10) / 10),
         })),
       inPointSec: undefined,
       outPointSec: undefined,
@@ -1225,15 +1320,21 @@ export function StudioView({
     uploadedFile?: File;
     engineOverride?: CaptionEngineId;
   }) => {
+    const targetClipId = activeClip.id;
     const lang = options?.targetLanguage || activeClip.captionLanguage || 'English';
     const uploadedFile = options?.uploadedFile;
+    if (uploadedFile) {
+      lastCaptionAudioFileRef.current = { clipId: targetClipId, file: uploadedFile };
+    }
     const effectiveEngine = options?.engineOverride ?? captionEngine;
     setIsAutoCaptioning(true);
     setAutoCaptionError(null);
     setAutoCaptionStatus(null);
+    setWhisperFallbackReady(false);
     setWhisperProgress(null);
     let stageTimer: number | null = null;
     let attachedVideoUrl: string | undefined;
+    const isStillActiveClip = () => latestClipRef.current?.id === targetClipId;
 
     try {
       let audioBase64: string | undefined;
@@ -1247,14 +1348,24 @@ export function StudioView({
       let effectiveSourceEndSec = activeClip.sourceEndSec;
 
       if (effectiveEngine === 'whisper-local') {
-        if (!uploadedFile && !activeClip.videoObjectUrl) {
+        const remoteMediaUrl =
+          !uploadedFile &&
+          !activeClip.videoObjectUrl &&
+          activeProject?.sourceUrl &&
+          !activeClip.youtubeVideoId
+            ? activeProject.sourceUrl
+            : undefined;
+
+        if (!uploadedFile && !activeClip.videoObjectUrl && !remoteMediaUrl) {
           throw new Error(
-            'Browser Whisper needs a local video or audio file. Click "Upload video/audio to transcribe" below for $0 local captions, or switch to Gemini AI.'
+            'Browser Whisper needs a local video or audio file, or a direct remote media URL. Upload a file below for $0 local captions, or retry with Gemini AI.'
           );
         }
 
         const modelLabel = formatWhisperModelLabel(whisperModelSize);
         let pcm16k: Float32Array;
+        const abortCtrl = new AbortController();
+        whisperAbortRef.current = abortCtrl;
 
         if (uploadedFile) {
           const isVideo = uploadedFile.type.startsWith('video/');
@@ -1265,38 +1376,56 @@ export function StudioView({
             attachedThumbUrl = scanned.thumbnailUrl || undefined;
           }
           setCaptionStage(`2/3 Decoding local audio for ${modelLabel}...`);
+          setWhisperProgress({
+            phase: 'extracting-audio',
+            progressPercent: 8,
+            backend: 'wasm',
+            detail: 'Decoding uploaded audio to 16kHz mono PCM...',
+          });
           const pcmTrack = await extractMonoPcmFromBlob(uploadedFile, {
             maxDurationSec: 180,
           });
-          if (!pcmTrack) {
-            throw new Error(
-              'Could not decode an audio track from that file. Try an MP4, WebM, MOV, MP3, or WAV recording.'
-            );
-          }
           pcm16k = pcmTrack.pcm16k;
           effectiveDurationSec = Math.max(2, pcmTrack.durationSec);
           effectiveSourceStartSec = 0;
           effectiveSourceEndSec = effectiveDurationSec;
-        } else {
+        } else if (activeClip.videoObjectUrl) {
           setCaptionStage(`1/2 Extracting clip audio slice for ${modelLabel}...`);
-          const pcmTrack = await extractMonoPcmFromObjectUrl(activeClip.videoObjectUrl!, {
+          setWhisperProgress({
+            phase: 'extracting-audio',
+            progressPercent: 8,
+            backend: 'wasm',
+            detail: 'Slicing & resampling clip audio to 16kHz mono PCM...',
+          });
+          const pcmTrack = await extractMonoPcmFromObjectUrl(activeClip.videoObjectUrl, {
             startSec: activeClip.sourceStartSec,
             endSec: activeClip.sourceEndSec,
             maxDurationSec: 180,
           });
-          if (!pcmTrack) {
-            throw new Error(
-              'Could not decode audio from this clip. Try re-uploading the video or audio file below.'
-            );
-          }
+          pcm16k = pcmTrack.pcm16k;
+          effectiveDurationSec = Math.max(2, pcmTrack.durationSec);
+          effectiveSourceStartSec = pcmTrack.slicedStartSec;
+          effectiveSourceEndSec = pcmTrack.slicedEndSec;
+        } else {
+          setCaptionStage(`1/2 Extracting remote clip audio for ${modelLabel}...`);
+          setWhisperProgress({
+            phase: 'extracting-audio',
+            progressPercent: 8,
+            backend: 'wasm',
+            detail: 'Extracting remote clip audio to 16kHz mono WAV...',
+          });
+          const pcmTrack = await extractMonoPcmFromUrl(remoteMediaUrl!, {
+            startSec: activeClip.sourceStartSec,
+            endSec: activeClip.sourceEndSec,
+            maxDurationSec: 180,
+            signal: abortCtrl.signal,
+          });
           pcm16k = pcmTrack.pcm16k;
           effectiveDurationSec = Math.max(2, pcmTrack.durationSec);
           effectiveSourceStartSec = pcmTrack.slicedStartSec;
           effectiveSourceEndSec = pcmTrack.slicedEndSec;
         }
 
-        const abortCtrl = new AbortController();
-        whisperAbortRef.current = abortCtrl;
         setCaptionStage(`Running ${modelLabel} locally in browser...`);
 
         const localResult = await transcribePcmWithBrowserWhisper({
@@ -1304,14 +1433,32 @@ export function StudioView({
           durationSec: effectiveDurationSec,
           modelSize: whisperModelSize,
           language: lang,
-          idPrefix: `${activeClip.id}-wh-${Date.now()}`,
+          idPrefix: `${targetClipId}-wh-${Date.now()}`,
           signal: abortCtrl.signal,
-          onProgress: (prog) => setWhisperProgress(prog),
+          onProgress: (prog) => {
+            if (isStillActiveClip()) {
+              setWhisperProgress(prog);
+            }
+          },
         });
 
-        onUpdateClip(activeClip.id, (clip) => ({
+        if (!isStillActiveClip()) {
+          if (attachedVideoUrl) {
+            evictCachedAudioBuffer(attachedVideoUrl);
+            URL.revokeObjectURL(attachedVideoUrl);
+            attachedVideoUrl = undefined;
+          }
+          return;
+        }
+
+        const finalClipDuration = attachedVideoUrl
+          ? effectiveDurationSec
+          : activeClip.durationSec;
+        const normalizedWords = normalizeClipWords(localResult.words, finalClipDuration);
+
+        onUpdateClip(targetClipId, (clip) => ({
           ...clip,
-          words: localResult.words,
+          words: normalizedWords,
           autoCaptionsEnabled: true,
           captionLanguage: lang,
           captionSource: 'whisper-local',
@@ -1319,14 +1466,10 @@ export function StudioView({
           captionSyncOffsetSec: 0,
           ...(clip.autoSfxEnabled !== false
             ? {
-                soundEffects: buildAutomatedSoundEffects(
-                  localResult.words,
-                  attachedVideoUrl ? effectiveDurationSec : clip.durationSec,
-                  {
-                    intensity: clip.editIntensity,
-                    enabled: true,
-                  }
-                ),
+                soundEffects: buildAutomatedSoundEffects(normalizedWords, finalClipDuration, {
+                  intensity: clip.editIntensity,
+                  enabled: true,
+                }),
               }
             : {}),
           ...(attachedVideoUrl
@@ -1348,12 +1491,12 @@ export function StudioView({
             : {}),
           ...(attachedThumbUrl ? { thumbnailUrl: attachedThumbUrl } : {}),
         }));
-        seekToTime(localResult.words[0]?.start ? localResult.words[0].start + 0.05 : 0.25);
+        seekToTime(normalizedWords[0]?.start ? normalizedWords[0].start + 0.05 : 0.25);
 
         setAutoCaptionStatus(
           `${formatWhisperModelLabel(localResult.modelSize)} (${
             localResult.backend === 'webgpu' ? 'WebGPU' : 'WASM'
-          }) · ${localResult.words.length} timed words in ${lang}.`
+          }) · ${normalizedWords.length} timed words in ${lang}.`
         );
         return;
       }
@@ -1371,11 +1514,6 @@ export function StudioView({
         const extracted = await extractAudioTrackBase64(uploadedFile, {
           maxDurationSec: 90,
         });
-        if (!extracted) {
-          throw new Error(
-            'Could not decode an audio track from that file. Try an MP4, WebM, MOV, MP3, or WAV recording.'
-          );
-        }
         audioBase64 = extracted.audioBase64;
         audioMimeType = extracted.audioMimeType;
         speechEnvelope = extracted.speechEnvelope;
@@ -1392,15 +1530,13 @@ export function StudioView({
           endSec: activeClip.sourceEndSec,
           maxDurationSec: 90,
         });
-        if (extracted) {
-          audioBase64 = extracted.audioBase64;
-          audioMimeType = extracted.audioMimeType;
-          speechEnvelope = extracted.speechEnvelope;
-          envelopeFrameSec = extracted.envelopeFrameSec;
-          effectiveDurationSec = Math.max(5, extracted.durationSec);
-          effectiveSourceStartSec = extracted.slicedStartSec;
-          effectiveSourceEndSec = extracted.slicedEndSec;
-        }
+        audioBase64 = extracted.audioBase64;
+        audioMimeType = extracted.audioMimeType;
+        speechEnvelope = extracted.speechEnvelope;
+        envelopeFrameSec = extracted.envelopeFrameSec;
+        effectiveDurationSec = Math.max(5, extracted.durationSec);
+        effectiveSourceStartSec = extracted.slicedStartSec;
+        effectiveSourceEndSec = extracted.slicedEndSec;
         setCaptionStage('3/3 Transcribing spoken words into captions...');
       } else {
         setCaptionStage('1/3 Scanning video scene...');
@@ -1414,7 +1550,7 @@ export function StudioView({
 
       const existingTranscript = activeClip.words.map((w) => w.text).join(' ');
       const result = await generateAutoCaptionsWithAI({
-        clipId: activeClip.id,
+        clipId: targetClipId,
         clipTitle: activeClip.title,
         sourceTitle: activeClip.sourceTitle,
         hookTitle: activeClip.hookTitle,
@@ -1430,6 +1566,15 @@ export function StudioView({
         keyframes,
       });
 
+      if (!isStillActiveClip()) {
+        if (attachedVideoUrl) {
+          evictCachedAudioBuffer(attachedVideoUrl);
+          URL.revokeObjectURL(attachedVideoUrl);
+          attachedVideoUrl = undefined;
+        }
+        return;
+      }
+
       // Automatically snap AI word timestamps onto the real decoded PCM audio waveform envelope
       const aligned =
         speechEnvelope && speechEnvelope.length >= 10
@@ -1441,9 +1586,14 @@ export function StudioView({
             )
           : { words: result.words, appliedOffsetSec: 0, confidence: 0 };
 
-      onUpdateClip(activeClip.id, (clip) => ({
+      const finalClipDuration = attachedVideoUrl
+        ? effectiveDurationSec
+        : activeClip.durationSec;
+      const normalizedAlignedWords = normalizeClipWords(aligned.words, finalClipDuration);
+
+      onUpdateClip(targetClipId, (clip) => ({
         ...clip,
-        words: aligned.words,
+        words: normalizedAlignedWords,
         autoCaptionsEnabled: true,
         captionLanguage: result.language,
         captionSource: result.captionSource,
@@ -1451,14 +1601,10 @@ export function StudioView({
         captionSyncOffsetSec: 0,
         ...(clip.autoSfxEnabled !== false
           ? {
-              soundEffects: buildAutomatedSoundEffects(
-                aligned.words,
-                attachedVideoUrl ? effectiveDurationSec : clip.durationSec,
-                {
-                  intensity: clip.editIntensity,
-                  enabled: true,
-                }
-              ),
+              soundEffects: buildAutomatedSoundEffects(normalizedAlignedWords, finalClipDuration, {
+                intensity: clip.editIntensity,
+                enabled: true,
+              }),
             }
           : {}),
         ...(attachedVideoUrl
@@ -1480,7 +1626,9 @@ export function StudioView({
           : {}),
         ...(attachedThumbUrl ? { thumbnailUrl: attachedThumbUrl } : {}),
       }));
-      seekToTime(aligned.words[0]?.start ? aligned.words[0].start + 0.05 : 0.25);
+      seekToTime(
+        normalizedAlignedWords[0]?.start ? normalizedAlignedWords[0].start + 0.05 : 0.25
+      );
 
       const sourcePrefix =
         result.captionSource === 'audio-transcribed'
@@ -1493,16 +1641,22 @@ export function StudioView({
           ? ` · Auto-aligned ${aligned.appliedOffsetSec > 0 ? '+' : ''}${aligned.appliedOffsetSec.toFixed(2)}s to audio`
           : '';
       setAutoCaptionStatus(
-        `${sourcePrefix} · ${aligned.words.length} timed words in ${result.language}${syncNote}.`
+        `${sourcePrefix} · ${normalizedAlignedWords.length} timed words in ${result.language}${syncNote}.`
       );
     } catch (err: unknown) {
       if (attachedVideoUrl) {
         evictCachedAudioBuffer(attachedVideoUrl);
         URL.revokeObjectURL(attachedVideoUrl);
       }
+      if (!isStillActiveClip()) {
+        return;
+      }
       if (err instanceof Error && err.name === 'AbortError') {
         setAutoCaptionStatus('Local Whisper transcription cancelled.');
       } else {
+        if (effectiveEngine === 'whisper-local') {
+          setWhisperFallbackReady(true);
+        }
         setAutoCaptionError(
           err instanceof Error ? err.message : 'Unable to auto-generate captions right now.'
         );
@@ -1510,9 +1664,11 @@ export function StudioView({
     } finally {
       if (stageTimer) window.clearTimeout(stageTimer);
       whisperAbortRef.current = null;
-      setWhisperProgress(null);
-      setIsAutoCaptioning(false);
-      setCaptionStage(null);
+      if (isStillActiveClip()) {
+        setWhisperProgress(null);
+        setIsAutoCaptioning(false);
+        setCaptionStage(null);
+      }
     }
   };
 
@@ -1528,8 +1684,11 @@ export function StudioView({
     const a = document.createElement('a');
     a.href = url;
     a.download = `${activeClip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}.srt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setExportNotice('Downloaded word-synced .SRT subtitle file.');
   };
 
@@ -1549,11 +1708,15 @@ export function StudioView({
       framingLayout: activeClip.framingLayout,
       editIntensity: activeClip.editIntensity,
       captionStyle: activeClip.captionStyle,
+      captionAnimation: resolveCaptionAnimationId(activeClip.captionAnimation),
+      captionFontFamily: activeClip.captionFontFamily,
+      captionPositionY: activeClip.captionPositionY,
       captionSyncOffsetSec,
       sourceRangeSec: [activeClip.sourceStartSec, activeClip.sourceEndSec],
       segments: activeClip.segments,
       markers: activeClip.markers ?? [],
       textOverlays: activeClip.textOverlays ?? [],
+      soundEffects: activeClip.soundEffects ?? [],
       colorGrade,
       motion,
       crop: normalizedCrop,
@@ -1570,8 +1733,11 @@ export function StudioView({
     const a = document.createElement('a');
     a.href = url;
     a.download = `${activeClip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-project.json`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setExportNotice('Exported Premiere timeline, viral metadata & subtitle package (.json).');
   };
 
@@ -1629,7 +1795,8 @@ export function StudioView({
       await navigator.clipboard.writeText(text);
       setCopiedViralPost(true);
       setExportNotice('Copied viral description and trending hashtags to clipboard.');
-      window.setTimeout(() => setCopiedViralPost(false), 2200);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => setCopiedViralPost(false), 2200);
     } catch {
       setExportNotice('Copy unavailable in this browser context — select and copy from the field above.');
     }
@@ -1642,6 +1809,18 @@ export function StudioView({
       ...clip,
       durationSec: clamped.endSec,
       sourceEndSec: clip.sourceStartSec + clamped.endSec,
+      words: normalizeClipWords(clip.words, clamped.endSec, {
+        dropBeyondDuration: true,
+      }),
+      soundEffects: (clip.soundEffects ?? []).filter(
+        (cue) => cue.timestampSec <= clamped.endSec + 0.05
+      ),
+      textOverlays: (clip.textOverlays ?? [])
+        .filter((ov) => ov.startSec < clamped.endSec)
+        .map((ov) => ({
+          ...ov,
+          endSec: Math.min(clamped.endSec, ov.endSec),
+        })),
       segments: [
         {
           id: `${clip.id}-seg-1`,
@@ -2013,7 +2192,10 @@ export function StudioView({
                         );
                       };
                       sendHandshake();
-                      window.setTimeout(sendHandshake, 450);
+                      if (ytHandshakeTimerRef.current !== null) {
+                        window.clearTimeout(ytHandshakeTimerRef.current);
+                      }
+                      ytHandshakeTimerRef.current = window.setTimeout(sendHandshake, 450);
                     }}
                     src={`https://www.youtube.com/embed/${activeClip.youtubeVideoId}?start=${ytPlayStartSec}&end=${Math.ceil(
                       activeClip.sourceEndSec
@@ -2528,7 +2710,9 @@ export function StudioView({
                   </button>
                 </div>
 
-                {captionEngine === 'whisper-local' && !activeClip.videoObjectUrl && (
+                {captionEngine === 'whisper-local' &&
+                  !activeClip.videoObjectUrl &&
+                  Boolean(activeClip.youtubeVideoId || !activeProject?.sourceUrl) && (
                   <div className="rounded-lg border border-[#E6E3DD] bg-white px-2.5 py-2 text-[11px] text-[#6B6862] space-y-1.5">
                     <p>
                       <strong className="font-medium text-[#B45309]">Local audio needed:</strong>{' '}
@@ -2620,10 +2804,34 @@ export function StudioView({
                 {autoCaptionError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-1.5 text-[11px] text-[#991B1B]"
+                    className="space-y-1.5 rounded-md border border-[#DC2626]/20 bg-[#FEF2F2] px-2.5 py-2 text-[11px] text-[#991B1B]"
                   >
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#DC2626]" aria-hidden="true" />
-                    <span>{autoCaptionError}</span>
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#DC2626]" aria-hidden="true" />
+                      <span>{autoCaptionError}</span>
+                    </div>
+                    {(whisperFallbackReady || captionEngine === 'whisper-local') &&
+                      !isAutoCaptioning && (
+                        <button
+                          type="button"
+                          data-testid="studio-fallback-gemini-btn"
+                          onClick={() => {
+                            handleChangeCaptionEngine('gemini');
+                            const cachedFile =
+                              lastCaptionAudioFileRef.current?.clipId === activeClip.id
+                                ? lastCaptionAudioFileRef.current.file
+                                : undefined;
+                            void handleRunAutoCaptions({
+                              engineOverride: 'gemini',
+                              uploadedFile: cachedFile,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-[#141413]/20 bg-white px-2 py-1 text-[10px] font-medium text-[#141413] hover:bg-[#FAF9F7] transition-colors"
+                        >
+                          <Sparkles className="h-3 w-3 text-[#EA580C]" aria-hidden="true" />
+                          <span>Retry with Gemini AI</span>
+                        </button>
+                      )}
                   </div>
                 )}
               </div>
@@ -3080,6 +3288,12 @@ export function StudioView({
                               }${aligned.appliedOffsetSec.toFixed(2)}s to match spoken audio.`
                             );
                           }
+                        } catch (snapErr: unknown) {
+                          setAutoCaptionError(
+                            snapErr instanceof Error
+                              ? snapErr.message
+                              : 'Unable to align captions to clip audio.'
+                          );
                         } finally {
                           setIsSnappingAudio(false);
                         }
@@ -4092,6 +4306,7 @@ export function StudioView({
             isCropMode={isCropMode}
             ytPlayStartSec={ytPlayStartSec}
             captionSyncOffsetSec={captionSyncOffsetSec}
+            animationPreviewNonce={captionAnimPreviewNonce}
             activeWindow={activeWindow}
             colorGrade={colorGrade}
             motion={motion}

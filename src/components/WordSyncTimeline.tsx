@@ -504,7 +504,7 @@ export const WordSyncTimeline = memo(function WordSyncTimeline({
                   aria-label="Word-sync timeline playhead scrubber"
                   aria-valuemin={0}
                   aria-valuemax={totalDuration}
-                  aria-valuenow={Math.round(currentTime * 100) / 100}
+                  aria-valuenow={Math.round(effectivePlayheadSec * 100) / 100}
                   tabIndex={0}
                   onPointerDown={(e) => {
                     e.preventDefault();

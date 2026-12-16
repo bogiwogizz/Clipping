@@ -148,6 +148,16 @@ export function WhisperProgressBar({
 }: WhisperProgressBarProps) {
   const clampedPct = Math.max(0, Math.min(100, Math.round(progress.progressPercent)));
   const isTranscribing = progress.phase === 'transcribing';
+  const badgeText =
+    progress.phase === 'transcribing'
+      ? progress.backend === 'webgpu'
+        ? 'WebGPU'
+        : 'WASM'
+      : progress.phase === 'extracting-audio'
+        ? 'Audio'
+        : progress.phase === 'aligning'
+          ? 'Align'
+          : `${clampedPct}%`;
 
   return (
     <div
@@ -163,11 +173,7 @@ export function WhisperProgressBar({
         </span>
         <div className="flex items-center gap-2 shrink-0">
           <span className="font-mono text-[10px] text-[#6B6862] tabular-nums">
-            {isTranscribing
-              ? progress.backend === 'webgpu'
-                ? 'WebGPU'
-                : 'WASM'
-              : `${clampedPct}%`}
+            {badgeText}
           </span>
           {onCancel && (
             <button

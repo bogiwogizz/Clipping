@@ -1,5 +1,10 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import { spawn } from 'child_process';
+import dns from 'dns/promises';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs/promises';
+import net from 'net';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -463,9 +468,305 @@ async function fetchImageInlinePart(
   }
 }
 
+const MAX_REMOTE_MEDIA_BYTES = 64 * 1024 * 1024;
+const MAX_AUDIO_BASE64_CHARS = 13_000_000;
+
+function isPrivateOrBlockedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // Multicast / reserved
+  return false;
+}
+
+function isPrivateOrBlockedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!ip) return true;
+  if (net.isIPv4(ip)) {
+    return isPrivateOrBlockedIpv4(ip);
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('ff')) {
+      return true;
+    }
+    const mappedPrefix = '::ffff:';
+    if (ip.startsWith(mappedPrefix)) {
+      const v4 = ip.slice(mappedPrefix.length);
+      if (net.isIPv4(v4)) return isPrivateOrBlockedIpv4(v4);
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeExternalHttpUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Enter a valid remote video or audio URL.');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// media URLs are supported.');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error('Local or internal network URLs cannot be fetched by the audio extractor.');
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrBlockedIp(host)) {
+      throw new Error('Private or loopback IP addresses are blocked.');
+    }
+    return parsed;
+  }
+
+  const resolved = await dns.lookup(host, { all: true }).catch(() => []);
+  if (resolved.length === 0) {
+    throw new Error(`Could not resolve remote host "${host}".`);
+  }
+  for (const addr of resolved) {
+    if (isPrivateOrBlockedIp(addr.address)) {
+      throw new Error('Remote URL resolves to a blocked private or internal network address.');
+    }
+  }
+  return parsed;
+}
+
+async function fetchRemoteMediaBounded(
+  initialUrl: string,
+  destPath: string,
+  signal?: AbortSignal
+): Promise<{ contentType: string; bytesWritten: number }> {
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= 4; hop += 1) {
+    if (signal?.aborted) {
+      throw new Error('Remote media download aborted by client.');
+    }
+    const safeUrl = await assertSafeExternalHttpUrl(currentUrl);
+    const timeoutSignal = AbortSignal.timeout(25000);
+    const requestSignal = signal
+      ? AbortSignal.any([signal, timeoutSignal])
+      : timeoutSignal;
+    const response = await fetch(safeUrl.toString(), {
+      redirect: 'manual',
+      signal: requestSignal,
+      headers: {
+        'User-Agent': 'Cutline-Audio-Extractor/1.0',
+      },
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new Error(`Remote media server redirected without a target (${response.status}).`);
+      }
+      currentUrl = new URL(location, safeUrl).toString();
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `Remote media host returned HTTP ${response.status} (${response.statusText || 'error'}).`
+      );
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+      throw new Error(
+        'Remote link points to a webpage instead of a direct video/audio file. Upload the media file for local Browser Whisper or switch to Gemini AI.'
+      );
+    }
+
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    if (contentLength > MAX_REMOTE_MEDIA_BYTES) {
+      throw new Error(
+        `Remote media (${Math.round(contentLength / (1024 * 1024))} MB) exceeds the 64 MB audio extraction limit.`
+      );
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error('Remote server returned an empty media stream.');
+    }
+
+    const handle = await fs.open(destPath, 'w');
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_REMOTE_MEDIA_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('Remote media download exceeded the 64 MB audio extraction limit.');
+        }
+        await handle.write(value);
+      }
+    } finally {
+      await handle.close().catch(() => {});
+    }
+
+    if (totalBytes === 0) {
+      throw new Error('Remote media URL returned an empty (0-byte) response.');
+    }
+
+    return { contentType, bytesWritten: totalBytes };
+  }
+
+  throw new Error('Too many HTTP redirects while fetching remote media URL.');
+}
+
+function runFfmpegToMonoWav(
+  inputPath: string,
+  options: { startSec?: number; durationSec?: number; signal?: AbortSignal }
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('Audio extraction aborted by client.'));
+      return;
+    }
+    const args: string[] = ['-hide_banner', '-loglevel', 'error', '-y'];
+    if (options.startSec !== undefined && options.startSec > 0.01) {
+      args.push('-ss', options.startSec.toFixed(3));
+    }
+    args.push('-i', inputPath);
+    if (options.durationSec !== undefined && options.durationSec > 0.1) {
+      args.push('-t', options.durationSec.toFixed(3));
+    }
+    args.push(
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'pcm_s16le',
+      '-f',
+      'wav',
+      'pipe:1'
+    );
+
+    const child = spawn('ffmpeg', args, { shell: false });
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrText = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error('Timed out while decoding remote audio track with ffmpeg.'));
+    }, 25000);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > 16 * 1024 * 1024) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          child.kill('SIGKILL');
+          reject(new Error('Extracted audio exceeds 16 MB WAV cap; try a shorter clip window.'));
+        }
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrText.length < 4096) {
+        stderrText += chunk.toString('utf8');
+      }
+    });
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      reject(new Error('Audio extraction aborted by client.'));
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      reject(new Error(`Unable to start server audio decoder: ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      const wavBuffer = Buffer.concat(stdoutChunks);
+      if (code !== 0 || wavBuffer.length <= 44) {
+        const lowerErr = stderrText.toLowerCase();
+        if (
+          lowerErr.includes('does not contain any stream') ||
+          lowerErr.includes('matches no streams') ||
+          lowerErr.includes('no audio') ||
+          wavBuffer.length <= 44
+        ) {
+          reject(new Error('This video has no decodable audio track.'));
+          return;
+        }
+        reject(
+          new Error(
+            stderrText.trim() || `Audio extraction failed with ffmpeg exit code ${code ?? 'unknown'}.`
+          )
+        );
+        return;
+      }
+      resolve(wavBuffer);
+    });
+  });
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!err) {
+      next();
+      return;
+    }
+    const bodyErr = err as { type?: string; status?: number; statusCode?: number; message?: string };
+    if (bodyErr.type === 'entity.too.large' || bodyErr.status === 413 || bodyErr.statusCode === 413) {
+      res.status(413).json({
+        error: 'Request payload exceeds the 25 MB limit. Trim the clip shorter or use Browser Whisper locally.',
+      });
+      return;
+    }
+    if (bodyErr instanceof SyntaxError || bodyErr.type === 'entity.parse.failed' || bodyErr.status === 400) {
+      if (req.path.startsWith('/api')) {
+        res.status(400).json({ error: 'Malformed JSON request body.' });
+        return;
+      }
+    }
+    next(err);
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -477,13 +778,112 @@ async function startServer() {
   });
 
   app.get('/api/resolve-url', async (req: Request, res: Response) => {
-    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
-    const ytMeta = await fetchYouTubeMeta(rawUrl);
-    if (!ytMeta) {
-      res.json({ resolved: false });
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+      const ytMeta = await fetchYouTubeMeta(rawUrl);
+      if (!ytMeta) {
+        res.json({ resolved: false });
+        return;
+      }
+      res.json({ resolved: true, ...ytMeta });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to resolve remote video metadata.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.options('/api/extract-audio', (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.status(204).end();
+  });
+
+  app.post('/api/extract-audio', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const body = (req.body ?? {}) as {
+      url?: string;
+      startSec?: number;
+      endSec?: number;
+      maxDurationSec?: number;
+    };
+    const rawUrl = typeof body.url === 'string' ? normalizeVideoUrlServer(body.url) : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Provide a valid remote media URL to extract audio.' });
       return;
     }
-    res.json({ resolved: true, ...ytMeta });
+
+    const ytId = extractYouTubeIdServer(rawUrl);
+    if (ytId) {
+      res.status(422).json({
+        code: 'YOUTUBE_REMOTE_REQUIRES_GEMINI',
+        error:
+          'Browser Whisper cannot fetch raw audio directly from YouTube links due to YouTube stream restrictions. Switch to Gemini AI for YouTube captions, or upload the video/audio file for free Browser Whisper.',
+      });
+      return;
+    }
+
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClose);
+
+    let tempDir: string | null = null;
+    try {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cutline-audio-'));
+      const tempInputPath = path.join(tempDir, 'remote-media');
+      await fetchRemoteMediaBounded(rawUrl, tempInputPath, abortController.signal);
+
+      const startSec =
+        body.startSec !== undefined && Number.isFinite(Number(body.startSec))
+          ? Math.max(0, Number(body.startSec))
+          : 0;
+      const maxDurationSec = Math.max(2, Math.min(180, Number(body.maxDurationSec) || 180));
+      const endSec =
+        body.endSec !== undefined && Number.isFinite(Number(body.endSec))
+          ? Number(body.endSec)
+          : undefined;
+      const rawSliceDuration =
+        endSec !== undefined && endSec > startSec ? endSec - startSec : maxDurationSec;
+      const durationSec = Math.max(0.5, Math.min(maxDurationSec, rawSliceDuration));
+
+      const wavBuffer = await runFfmpegToMonoWav(tempInputPath, {
+        startSec,
+        durationSec,
+        signal: abortController.signal,
+      });
+
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(wavBuffer.byteLength));
+      res.send(wavBuffer);
+    } catch (err: unknown) {
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : 'Unable to extract audio from remote media URL.';
+      const status = /blocked|invalid|only http/i.test(msg)
+        ? 400
+        : /no decodable audio|webpage instead/i.test(msg)
+          ? 422
+          : 502;
+      res.status(status).json({ error: msg });
+    } finally {
+      res.off('close', onClose);
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
   });
 
   app.post('/api/analyze-video', async (req: Request, res: Response) => {
@@ -573,6 +973,13 @@ async function startServer() {
         'video-context';
 
       const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+      if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+        res.status(413).json({
+          error:
+            'Extracted audio payload exceeds the safe upload limit. Try a shorter clip window (< 90s).',
+        });
+        return;
+      }
       const audioMimeType =
         typeof body.audioMimeType === 'string' && body.audioMimeType.trim()
           ? body.audioMimeType.trim()
@@ -1114,6 +1521,13 @@ async function startServer() {
         Math.min(sourceStartSec + 180, Math.ceil(Number(body.sourceEndSec) || sourceStartSec + durationSec))
       );
       const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+      if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+        res.status(413).json({
+          error:
+            'Audio track payload exceeds the 9.5 MB upload limit. Trim a shorter clip (< 90s) or run local Browser Whisper.',
+        });
+        return;
+      }
       const audioMimeType =
         typeof body.audioMimeType === 'string' && body.audioMimeType.trim()
           ? body.audioMimeType.trim()
@@ -1464,6 +1878,16 @@ async function startServer() {
       const { status, message } = extractReadableError(err);
       res.status(status).json({ error: message });
     }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+    res.status(500).json({ error: msg });
   });
 
   if (process.env.NODE_ENV !== 'production') {

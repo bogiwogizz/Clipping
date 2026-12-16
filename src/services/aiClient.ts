@@ -13,6 +13,8 @@ import type {
 import { STUDIO_IMAGES } from '../data/seedData';
 import { clamp, computeViralityTotal } from '../utils/clipEngine';
 import { expandTimedCuesToWords } from '../utils/captionSync';
+import { MAX_GEMINI_AUDIO_BASE64_CHARS } from '../utils/audioExtractor';
+import { normalizeClipWords } from '../utils/wordSyncEngine';
 import { getEditingStylePreset } from '../utils/editingPresets';
 import { buildAutomatedSoundEffects } from '../utils/soundEffectsEngine';
 import {
@@ -20,6 +22,33 @@ import {
   mergeViralTags,
   normalizeHashtags,
 } from '../utils/viralMetadata';
+
+async function parseApiJsonResponse<T extends { error?: string }>(
+  response: Response,
+  contextLabel: string
+): Promise<T> {
+  const contentType = response.headers.get('content-type') || '';
+  let payload: T | null = null;
+
+  if (contentType.includes('application/json')) {
+    payload = (await response.json().catch(() => null)) as T | null;
+  } else {
+    const rawBody = await response.text().catch(() => '');
+    try {
+      payload = rawBody ? (JSON.parse(rawBody) as T) : null;
+    } catch {
+      payload = null;
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(payload?.error || `${contextLabel} failed (${response.status}).`);
+  }
+  if (!payload) {
+    throw new Error(`${contextLabel} returned an unreadable response. Please retry.`);
+  }
+  return payload;
+}
 
 export interface AnalyzeVideoRequest {
   sourceTitle: string;
@@ -124,6 +153,12 @@ const FALLBACK_THUMBS = [
 export async function analyzeVideoWithAI(
   req: AnalyzeVideoRequest
 ): Promise<{ project: SourceProject; clips: HighlightClip[] }> {
+  if (req.audioBase64 && req.audioBase64.length > MAX_GEMINI_AUDIO_BASE64_CHARS) {
+    throw new Error(
+      'Extracted audio exceeds the Gemini upload size limit. Trim the clip shorter or switch to Browser Whisper for $0 local transcription.'
+    );
+  }
+
   const response = await fetch('/api/analyze-video', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -145,13 +180,10 @@ export async function analyzeVideoWithAI(
     }),
   });
 
-  const payload = (await response.json().catch(() => ({}))) as RawGeminiAnalyzeResponse;
-
-  if (!response.ok) {
-    throw new Error(
-      payload.error || `Scene detection request failed (${response.status}).`
-    );
-  }
+  const payload = await parseApiJsonResponse<RawGeminiAnalyzeResponse>(
+    response,
+    'Scene detection request'
+  );
 
   const nowIso = new Date().toISOString();
   const projectId = `proj-${Date.now()}`;
@@ -205,18 +237,20 @@ export async function analyzeVideoWithAI(
 
     const clipId = `clip-${Date.now()}-${idx + 1}`;
     // Server already returns clip-relative [0..durationSec] word timestamps; pass 0..durationSec to prevent double-subtraction
-    const words: SubtitleWord[] = expandTimedCuesToWords(
-      (raw.words ?? []).map((w) => ({
+    const rawWordItems = (Array.isArray(raw.words) ? raw.words : [])
+      .filter((w) => w && typeof w.text === 'string' && w.text.trim().length > 0)
+      .map((w) => ({
         text: w.text,
         start: w.start,
         end: w.end,
-      })),
-      clipId,
-      {
+      }));
+    const words: SubtitleWord[] = normalizeClipWords(
+      expandTimedCuesToWords(rawWordItems, clipId, {
         clipDurationSec: durationSec,
         sourceStartSec: 0,
         sourceEndSec: durationSec,
-      }
+      }),
+      durationSec
     );
 
     const thumb =
@@ -328,18 +362,14 @@ export async function generateSocialCopyWithAI(input: {
     body: JSON.stringify(input),
   });
 
-  const payload = (await response.json().catch(() => ({}))) as {
+  const payload = await parseApiJsonResponse<{
     headline?: string;
     caption?: string;
     description?: string;
     hashtags?: string[];
     sources?: Array<{ title: string; uri: string }>;
     error?: string;
-  };
-
-  if (!response.ok) {
-    throw new Error(payload.error || `Social copy generation failed (${response.status}).`);
-  }
+  }>(response, 'Social copy generation');
 
   const caption = (payload.caption || payload.description || input.clipTitle).trim();
   const hashtags = normalizeHashtags(payload.hashtags, 12);
@@ -374,6 +404,12 @@ export async function generateAutoCaptionsWithAI(input: {
   captionSource: 'audio-transcribed' | 'youtube-audio-scanned' | 'video-context';
   heardTranscript?: string;
 }> {
+  if (input.audioBase64 && input.audioBase64.length > MAX_GEMINI_AUDIO_BASE64_CHARS) {
+    throw new Error(
+      'Extracted clip audio exceeds the Gemini upload limit. Trim the clip under 90s or switch to Browser Whisper.'
+    );
+  }
+
   const response = await fetch('/api/auto-captions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -394,35 +430,17 @@ export async function generateAutoCaptionsWithAI(input: {
     }),
   });
 
-  const contentType = response.headers.get('content-type') || '';
-  let payload: {
+  const payload = await parseApiJsonResponse<{
     language?: string;
     captionSource?: 'audio-transcribed' | 'youtube-audio-scanned' | 'video-context';
     heardTranscript?: string;
     words?: Array<{ text: string; start: number; end: number }>;
     error?: string;
-  } | null = null;
+  }>(response, 'Auto-caption request');
 
-  if (contentType.includes('application/json')) {
-    payload = await response.json().catch(() => null);
-  } else {
-    const rawBody = await response.text().catch(() => '');
-    try {
-      payload = rawBody ? JSON.parse(rawBody) : null;
-    } catch {
-      payload = null;
-    }
-  }
-
-  if (!response.ok) {
-    throw new Error(payload?.error || `Auto-caption request failed (${response.status}).`);
-  }
-
-  if (!payload) {
-    throw new Error('Auto-caption server returned an unreadable response. Please retry.');
-  }
-
-  const rawWords = Array.isArray(payload.words) ? payload.words : [];
+  const rawWords = (Array.isArray(payload.words) ? payload.words : []).filter(
+    (w) => w && typeof w.text === 'string' && w.text.trim().length > 0
+  );
   if (rawWords.length === 0) {
     throw new Error('Auto-captioning returned no timed words. Please try again.');
   }
@@ -434,14 +452,17 @@ export async function generateAutoCaptionsWithAI(input: {
   const safeClipDuration = Math.max(2, Number(input.durationSec) || 30, maxRawEnd);
 
   // Server already returns clip-relative [0..durationSec] word timestamps; avoid double-subtraction or clipping
-  const words = expandTimedCuesToWords(
-    rawWords.map((w) => ({ text: w.text, start: w.start, end: w.end })),
-    `${input.clipId}-ac-${Date.now()}`,
-    {
-      clipDurationSec: safeClipDuration,
-      sourceStartSec: 0,
-      sourceEndSec: safeClipDuration,
-    }
+  const words = normalizeClipWords(
+    expandTimedCuesToWords(
+      rawWords.map((w) => ({ text: w.text, start: w.start, end: w.end })),
+      `${input.clipId}-ac-${Date.now()}`,
+      {
+        clipDurationSec: safeClipDuration,
+        sourceStartSec: 0,
+        sourceEndSec: safeClipDuration,
+      }
+    ),
+    safeClipDuration
   );
 
   if (words.length === 0) {

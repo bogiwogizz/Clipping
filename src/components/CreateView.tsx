@@ -49,7 +49,9 @@ import {
   extractAudioTrackBase64,
   extractMonoPcmFromBlob,
   extractMonoPcmFromObjectUrl,
+  extractMonoPcmFromUrl,
 } from '../utils/audioExtractor';
+import { normalizeClipWords } from '../utils/wordSyncEngine';
 import { groupCaptionStylesByCategory } from '../utils/captionStyles';
 import {
   applyEditingPresetToClip,
@@ -148,14 +150,24 @@ export function CreateView({
   );
   const [whisperProgress, setWhisperProgress] = useState<BrowserWhisperProgress | null>(null);
   const whisperAbortRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     const syncPrefs = () => {
       setCaptionEngine(loadPreferredCaptionEngine());
       setWhisperModelSize(loadPreferredWhisperModel());
     };
     window.addEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
-    return () => window.removeEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
+    return () => {
+      isMountedRef.current = false;
+      window.removeEventListener(CAPTION_PREF_SYNC_EVENT, syncPrefs);
+      if (whisperAbortRef.current) {
+        whisperAbortRef.current.abort();
+        whisperAbortRef.current = null;
+        cancelBrowserWhisperTranscription();
+      }
+    };
   }, []);
 
   const handleChangeCaptionEngine = (nextEngine: CaptionEngineId) => {
@@ -187,6 +199,7 @@ export function CreateView({
   const [analysisStep, setAnalysisStep] = useState<1 | 2 | 3>(1);
   const [progressStage, setProgressStage] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [whisperFallbackAvailable, setWhisperFallbackAvailable] = useState(false);
 
   // Auto-resolve pasted YouTube links to show the real video thumbnail, title, and channel
   useEffect(() => {
@@ -235,10 +248,11 @@ export function CreateView({
     setErrorMessage(null);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runAnalysis = async (engineOverride?: CaptionEngineId) => {
     setErrorMessage(null);
+    setWhisperFallbackAvailable(false);
 
+    const effectiveEngine = engineOverride ?? captionEngine;
     const normalizedUrl = normalizeVideoUrl(sourceUrl);
     const trimmedTranscript = transcript.trim();
 
@@ -324,10 +338,17 @@ export function CreateView({
           }
         > = {};
 
-        const canListen = Boolean(videoObjectUrl || resolvedYt?.youtubeVideoId);
+        const remoteMediaUrl =
+          !videoObjectUrl && normalizedUrl && !extractYouTubeVideoId(normalizedUrl)
+            ? normalizedUrl
+            : undefined;
+        const canListen = Boolean(
+          videoObjectUrl || remoteMediaUrl || resolvedYt?.youtubeVideoId
+        );
+
         if (autoCaptionsEnabled && canListen) {
           setAnalysisStep(2);
-          if (videoObjectUrl && captionEngine === 'whisper-local') {
+          if ((videoObjectUrl || remoteMediaUrl) && effectiveEngine === 'whisper-local') {
             const abortCtrl = new AbortController();
             whisperAbortRef.current = abortCtrl;
             let completed = 0;
@@ -335,37 +356,56 @@ export function CreateView({
             setProgressStage(
               `2/3 Transcribing locally with ${modelLabel} (0/${preValidated.length} clips)...`
             );
+            const sliceErrors: string[] = [];
             for (const item of preValidated) {
               if (abortCtrl.signal.aborted) {
-                throw new Error('Local Whisper transcription cancelled.');
+                const abortErr = new Error('Local Whisper transcription cancelled.');
+                abortErr.name = 'AbortError';
+                throw abortErr;
               }
               try {
-                const pcmTrack = await extractMonoPcmFromObjectUrl(videoObjectUrl, {
-                  startSec: item.startSec,
-                  endSec: item.endSec,
-                  maxDurationSec: 120,
+                setWhisperProgress({
+                  phase: 'extracting-audio',
+                  progressPercent: 8,
+                  backend: 'wasm',
+                  detail: `Extracting 16kHz mono audio slice for "${item.title}"...`,
                 });
-                if (pcmTrack) {
-                  const localResult = await transcribePcmWithBrowserWhisper({
-                    pcm16k: pcmTrack.pcm16k,
-                    durationSec: item.durationSec,
-                    modelSize: whisperModelSize,
-                    language: captionLanguage,
-                    idPrefix: `manual-${item.id}`,
-                    signal: abortCtrl.signal,
-                    onProgress: (prog) => setWhisperProgress(prog),
-                  });
-                  captionsByTimingId[item.id] = {
-                    words: localResult.words,
-                    captionSource: 'whisper-local',
-                    whisperModelUsed: localResult.modelSize,
-                  };
-                }
+                const pcmTrack = videoObjectUrl
+                  ? await extractMonoPcmFromObjectUrl(videoObjectUrl, {
+                      startSec: item.startSec,
+                      endSec: item.endSec,
+                      maxDurationSec: 120,
+                    })
+                  : await extractMonoPcmFromUrl(remoteMediaUrl!, {
+                      startSec: item.startSec,
+                      endSec: item.endSec,
+                      maxDurationSec: 120,
+                      signal: abortCtrl.signal,
+                    });
+
+                const localResult = await transcribePcmWithBrowserWhisper({
+                  pcm16k: pcmTrack.pcm16k,
+                  durationSec: item.durationSec,
+                  modelSize: whisperModelSize,
+                  language: captionLanguage,
+                  idPrefix: `manual-${item.id}`,
+                  signal: abortCtrl.signal,
+                  onProgress: (prog) => setWhisperProgress(prog),
+                });
+                captionsByTimingId[item.id] = {
+                  words: normalizeClipWords(localResult.words, item.durationSec),
+                  captionSource: 'whisper-local',
+                  whisperModelUsed: localResult.modelSize,
+                };
               } catch (sliceErr: unknown) {
                 if (sliceErr instanceof Error && sliceErr.name === 'AbortError') {
                   throw sliceErr;
                 }
-                // Keep manual clip ready for editing even if a slice has no spoken words
+                const msg =
+                  sliceErr instanceof Error
+                    ? sliceErr.message
+                    : 'Browser Whisper failed to transcribe this clip slice.';
+                sliceErrors.push(`${item.title}: ${msg}`);
               } finally {
                 completed += 1;
                 setProgressStage(
@@ -375,8 +415,16 @@ export function CreateView({
             }
             setWhisperProgress(null);
             whisperAbortRef.current = null;
+            if (sliceErrors.length > 0) {
+              throw new Error(
+                sliceErrors.length === 1
+                  ? sliceErrors[0]
+                  : `Browser Whisper failed on ${sliceErrors.length}/${preValidated.length} clips: ${sliceErrors[0]}`
+              );
+            }
           } else {
             let completed = 0;
+            const sliceErrors: string[] = [];
             setProgressStage(
               `2/3 Listening & syncing captions (0/${preValidated.length} timing clips)...`
             );
@@ -392,12 +440,10 @@ export function CreateView({
                     endSec: item.endSec,
                     maxDurationSec: 90,
                   });
-                  if (slice) {
-                    audioBase64 = slice.audioBase64;
-                    audioMimeType = slice.audioMimeType;
-                    speechEnvelope = slice.speechEnvelope;
-                    envelopeFrameSec = slice.envelopeFrameSec;
-                  }
+                  audioBase64 = slice.audioBase64;
+                  audioMimeType = slice.audioMimeType;
+                  speechEnvelope = slice.speechEnvelope;
+                  envelopeFrameSec = slice.envelopeFrameSec;
                 }
 
                 if (audioBase64 || resolvedYt?.youtubeVideoId) {
@@ -423,12 +469,16 @@ export function CreateView({
                         ).words
                       : res.words;
                   captionsByTimingId[item.id] = {
-                    words: alignedWords,
+                    words: normalizeClipWords(alignedWords, item.durationSec),
                     captionSource: res.captionSource,
                   };
                 }
-              } catch {
-                // Keep manual clip ready for editing even if a slice has no spoken words
+              } catch (sliceErr: unknown) {
+                const msg =
+                  sliceErr instanceof Error
+                    ? sliceErr.message
+                    : 'Auto-captioning failed for this timing.';
+                sliceErrors.push(`${item.title}: ${msg}`);
               } finally {
                 completed += 1;
                 setProgressStage(
@@ -436,6 +486,13 @@ export function CreateView({
                 );
               }
             });
+            if (sliceErrors.length > 0) {
+              throw new Error(
+                sliceErrors.length === 1
+                  ? sliceErrors[0]
+                  : `Auto-captioning failed on ${sliceErrors.length}/${preValidated.length} clips: ${sliceErrors[0]}`
+              );
+            }
           }
         }
 
@@ -491,6 +548,13 @@ export function CreateView({
           aspectRatio,
         }));
 
+        if (!isMountedRef.current) {
+          if (videoObjectUrl) {
+            evictCachedAudioBuffer(videoObjectUrl);
+            URL.revokeObjectURL(videoObjectUrl);
+          }
+          return;
+        }
         onProjectCreated(project, clips);
         setSourceUrl('');
         setSourceTitle('');
@@ -502,6 +566,10 @@ export function CreateView({
         if (videoObjectUrl) {
           evictCachedAudioBuffer(videoObjectUrl);
           URL.revokeObjectURL(videoObjectUrl);
+        }
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        if (!isAbort && effectiveEngine === 'whisper-local') {
+          setWhisperFallbackAvailable(true);
         }
         setErrorMessage(
           err instanceof Error
@@ -554,45 +622,82 @@ export function CreateView({
         thumbnailUrl = extracted.thumbnailUrl || undefined;
 
         setAnalysisStep(2);
-        if (autoCaptionsEnabled && captionEngine === 'whisper-local') {
+        if (autoCaptionsEnabled && effectiveEngine === 'whisper-local') {
           const modelLabel = formatWhisperModelLabel(whisperModelSize);
           setProgressStage(`2/3 Transcribing audio locally with ${modelLabel}...`);
+          setWhisperProgress({
+            phase: 'extracting-audio',
+            progressPercent: 8,
+            backend: 'wasm',
+            detail: 'Decoding audio track to 16kHz mono PCM...',
+          });
           const pcmTrack = await extractMonoPcmFromBlob(selectedFile, {
             maxDurationSec: 180,
           });
-          if (pcmTrack) {
-            analyzedWindowSec = pcmTrack.durationSec;
-            const abortCtrl = new AbortController();
-            whisperAbortRef.current = abortCtrl;
-            const localResult = await transcribePcmWithBrowserWhisper({
-              pcm16k: pcmTrack.pcm16k,
-              durationSec: pcmTrack.durationSec,
-              modelSize: whisperModelSize,
-              language: captionLanguage,
-              idPrefix: `wh-full-${Date.now()}`,
-              signal: abortCtrl.signal,
-              onProgress: (prog) => setWhisperProgress(prog),
-            });
-            whisperFullWords = localResult.words;
-            whisperTranscriptText = localResult.text;
-            setWhisperProgress(null);
-            whisperAbortRef.current = null;
-          }
+          analyzedWindowSec = pcmTrack.durationSec;
+          const abortCtrl = new AbortController();
+          whisperAbortRef.current = abortCtrl;
+          const localResult = await transcribePcmWithBrowserWhisper({
+            pcm16k: pcmTrack.pcm16k,
+            durationSec: pcmTrack.durationSec,
+            modelSize: whisperModelSize,
+            language: captionLanguage,
+            idPrefix: `wh-full-${Date.now()}`,
+            signal: abortCtrl.signal,
+            onProgress: (prog) => setWhisperProgress(prog),
+          });
+          whisperFullWords = localResult.words;
+          whisperTranscriptText = localResult.text;
+          setWhisperProgress(null);
+          whisperAbortRef.current = null;
         } else {
           setProgressStage('2/3 Listening to the video audio track for spoken words...');
           const extractedAudio = await extractAudioTrackBase64(selectedFile, {
             maxDurationSec: 120,
           });
-          if (extractedAudio) {
-            audioBase64 = extractedAudio.audioBase64;
-            audioMimeType = extractedAudio.audioMimeType;
-            analyzedWindowSec = extractedAudio.durationSec;
-          }
+          audioBase64 = extractedAudio.audioBase64;
+          audioMimeType = extractedAudio.audioMimeType;
+          analyzedWindowSec = extractedAudio.durationSec;
         }
+      } else if (
+        autoCaptionsEnabled &&
+        effectiveEngine === 'whisper-local' &&
+        normalizedUrl &&
+        !extractYouTubeVideoId(normalizedUrl)
+      ) {
+        setAnalysisStep(2);
+        const modelLabel = formatWhisperModelLabel(whisperModelSize);
+        setProgressStage(`2/3 Extracting remote audio locally for ${modelLabel}...`);
+        const abortCtrl = new AbortController();
+        whisperAbortRef.current = abortCtrl;
+        setWhisperProgress({
+          phase: 'extracting-audio',
+          progressPercent: 8,
+          backend: 'wasm',
+          detail: 'Extracting remote audio track via server proxy...',
+        });
+        const pcmTrack = await extractMonoPcmFromUrl(normalizedUrl, {
+          maxDurationSec: 180,
+          signal: abortCtrl.signal,
+        });
+        analyzedWindowSec = pcmTrack.durationSec;
+        const localResult = await transcribePcmWithBrowserWhisper({
+          pcm16k: pcmTrack.pcm16k,
+          durationSec: pcmTrack.durationSec,
+          modelSize: whisperModelSize,
+          language: captionLanguage,
+          idPrefix: `wh-remote-${Date.now()}`,
+          signal: abortCtrl.signal,
+          onProgress: (prog) => setWhisperProgress(prog),
+        });
+        whisperFullWords = localResult.words;
+        whisperTranscriptText = localResult.text;
+        setWhisperProgress(null);
+        whisperAbortRef.current = null;
       }
 
       const platform = selectedFile ? 'upload' : detectSourcePlatform(normalizedUrl);
-      if (selectedFile) {
+      if (selectedFile || whisperFullWords) {
         setAnalysisStep(3);
         setProgressStage(
           whisperFullWords
@@ -650,11 +755,14 @@ export function CreateView({
 
       const finalClips = whisperFullWords
         ? clips.map((clip) => {
-            const sliced = sliceNormalizedWordsForClip(
-              whisperFullWords!,
-              clip.sourceStartSec,
-              clip.sourceEndSec,
-              `${clip.id}-wh`
+            const sliced = normalizeClipWords(
+              sliceNormalizedWordsForClip(
+                whisperFullWords!,
+                clip.sourceStartSec,
+                clip.sourceEndSec,
+                `${clip.id}-wh`
+              ),
+              clip.durationSec
             );
             if (sliced.length === 0) return clip;
             return {
@@ -671,6 +779,14 @@ export function CreateView({
           })
         : clips;
 
+      if (!isMountedRef.current) {
+        if (videoObjectUrl) {
+          evictCachedAudioBuffer(videoObjectUrl);
+          URL.revokeObjectURL(videoObjectUrl);
+        }
+        return;
+      }
+
       onProjectCreated(project, finalClips);
       setSourceUrl('');
       setSourceTitle('');
@@ -682,6 +798,10 @@ export function CreateView({
         evictCachedAudioBuffer(videoObjectUrl);
         URL.revokeObjectURL(videoObjectUrl);
       }
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      if (!isAbort && effectiveEngine === 'whisper-local') {
+        setWhisperFallbackAvailable(true);
+      }
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to analyze video. Please try again.'
       );
@@ -692,6 +812,11 @@ export function CreateView({
       setIsAnalyzing(false);
       setProgressStage('');
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runAnalysis();
   };
 
   return (
@@ -1201,8 +1326,8 @@ export function CreateView({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E6E3DD] bg-white px-3 py-2 text-[11px] text-[#6B6862]">
                     <span>
                       <strong className="font-medium text-[#B45309]">Local audio note:</strong>{' '}
-                      Browser Whisper transcribes uploaded files locally ($0). Pasted links fall
-                      back to Gemini AI unless you upload the video/audio file.
+                      Browser Whisper runs locally ($0) for uploaded files and direct media URLs.
+                      YouTube links fall back to Gemini AI unless you upload the video/audio file.
                     </span>
                     <div className="flex items-center gap-3 shrink-0">
                       <button
@@ -1299,10 +1424,25 @@ export function CreateView({
           {errorMessage && (
             <div
               role="alert"
-              className="flex items-start gap-2.5 rounded-lg border border-[#DC2626]/25 bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-[#DC2626]/25 bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]"
             >
-              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#DC2626]" aria-hidden="true" />
-              <span>{errorMessage}</span>
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#DC2626]" aria-hidden="true" />
+                <span>{errorMessage}</span>
+              </div>
+              {whisperFallbackAvailable && !isAnalyzing && (
+                <button
+                  type="button"
+                  data-testid="create-fallback-gemini-btn"
+                  onClick={() => {
+                    handleChangeCaptionEngine('gemini');
+                    void runAnalysis('gemini');
+                  }}
+                  className="shrink-0 rounded-md border border-[#141413]/20 bg-white px-2.5 py-1 text-xs font-medium text-[#141413] hover:bg-[#FAF9F7] transition-colors whitespace-nowrap"
+                >
+                  Retry with Gemini AI
+                </button>
+              )}
             </div>
           )}
         </form>

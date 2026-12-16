@@ -18,6 +18,7 @@ import {
   formatTimecode,
   getWeekDates,
   groupPostsByDate,
+  isValidIsoDate,
 } from '../utils/clipEngine';
 
 interface SchedulerViewProps {
@@ -83,7 +84,8 @@ export function SchedulerView({
   );
 
   const shiftWeek = (deltaDays: number) => {
-    const d = new Date(`${anchorDate}T12:00:00`);
+    const safeAnchor = isValidIsoDate(anchorDate) ? anchorDate : '2026-12-03';
+    const d = new Date(`${safeAnchor}T12:00:00`);
     d.setDate(d.getDate() + deltaDays);
     const yyyy = d.getFullYear();
     const mm = String(d.getMonth() + 1).padStart(2, '0');

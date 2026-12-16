@@ -8,6 +8,9 @@ function getAudioContext(): AudioContext | null {
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return null;
+  if (sharedAudioCtx && sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = null;
+  }
   if (!sharedAudioCtx) {
     try {
       sharedAudioCtx = new AudioCtx();

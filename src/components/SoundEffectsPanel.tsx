@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   ChevronDown,
@@ -71,6 +71,15 @@ export const SoundEffectsPanel = memo(function SoundEffectsPanel({
   const [selectedEffectId, setSelectedEffectId] = useState<SoundEffectPresetId>('punch');
   const [auditioningId, setAuditioningId] = useState<string | null>(null);
   const [showAllWordsPicker, setShowAllWordsPicker] = useState<boolean>(false);
+  const auditionTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+      }
+    };
+  }, []);
 
   const cues = clip.soundEffects ?? [];
   const autoSfxEnabled = clip.autoSfxEnabled !== false;
@@ -98,8 +107,12 @@ export const SoundEffectsPanel = memo(function SoundEffectsPanel({
     onTriggerFlash?.(preset.shortLabel, preset.accentHex);
     const idKey = flashKey ?? effectId;
     setAuditioningId(idKey);
-    window.setTimeout(() => {
+    if (auditionTimerRef.current !== null) {
+      window.clearTimeout(auditionTimerRef.current);
+    }
+    auditionTimerRef.current = window.setTimeout(() => {
       setAuditioningId((prev) => (prev === idKey ? null : prev));
+      auditionTimerRef.current = null;
     }, 320);
   };
 
