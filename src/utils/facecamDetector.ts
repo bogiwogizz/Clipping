@@ -64,17 +64,75 @@ const VALID_CORNERS = new Set<FacecamCorner>([
   'none',
 ]);
 
+export const MAX_FACECAM_AREA_RATIO = 0.65;
+
 function round4(val: number): number {
   return Math.round(val * 10000) / 10000;
 }
 
+type RawBoxInput =
+  | Partial<NormalizedCropBox>
+  | [number, number, number, number]
+  | null
+  | undefined;
+
+export function normalizeRawBoxScale(
+  input: RawBoxInput
+): Partial<NormalizedCropBox> | null | undefined {
+  if (!input) return input;
+
+  let candidate: Partial<NormalizedCropBox>;
+  if (Array.isArray(input) && input.length >= 4) {
+    // Gemini native box_2d tuple: [ymin, xmin, ymax, xmax]
+    const ymin = Number(input[0]);
+    const xmin = Number(input[1]);
+    const ymax = Number(input[2]);
+    const xmax = Number(input[3]);
+    candidate = {
+      x: xmin,
+      y: ymin,
+      width: xmax - xmin,
+      height: ymax - ymin,
+    };
+  } else if (typeof input === 'object' && !Array.isArray(input)) {
+    candidate = input;
+  } else {
+    return undefined;
+  }
+
+  const nums = [candidate.x, candidate.y, candidate.width, candidate.height].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v)
+  );
+  if (nums.length === 0) return candidate;
+
+  const maxAbs = Math.max(...nums.map((n) => Math.abs(n)));
+  let divisor = 1;
+  if (maxAbs > 1.05 && maxAbs <= 100) {
+    divisor = 100;
+  } else if (maxAbs > 100 && maxAbs <= 1000) {
+    divisor = 1000;
+  } else if (maxAbs > 1000) {
+    divisor = 1000;
+  }
+
+  if (divisor === 1) return candidate;
+
+  return {
+    x: candidate.x !== undefined ? candidate.x / divisor : undefined,
+    y: candidate.y !== undefined ? candidate.y / divisor : undefined,
+    width: candidate.width !== undefined ? candidate.width / divisor : undefined,
+    height: candidate.height !== undefined ? candidate.height / divisor : undefined,
+  };
+}
+
 function clampBoxWithMins(
-  input: Partial<NormalizedCropBox> | null | undefined,
+  input: RawBoxInput,
   fallback: NormalizedCropBox,
   minW: number,
   minH: number
 ): NormalizedCropBox {
-  const base = clampNormalizedBox(input, fallback);
+  const scaled = normalizeRawBoxScale(input);
+  const base = clampNormalizedBox(scaled, fallback);
   const width = clamp(base.width, minW, 1);
   const height = clamp(base.height, minH, 1);
   const x = clamp(base.x, 0, Math.max(0, 1 - width));
@@ -364,6 +422,25 @@ export function sanitizeFacecamDetection(
     MIN_FACECAM_WIDTH,
     MIN_FACECAM_HEIGHT
   );
+
+  // Reject oversized webcam detections (>65% frame area) so full-screen scenes never pass as PIP corners
+  if (clampedFacecam.width * clampedFacecam.height > MAX_FACECAM_AREA_RATIO) {
+    return {
+      applicable: false,
+      status: 'fullscreen-reaction',
+      hasFacecam,
+      confidence,
+      facecamStyle: 'fullscreen',
+      corner: 'center',
+      facecamBox: { ...DEFAULT_FACECAM_BOX },
+      gameplayBox: { ...DEFAULT_GAMEPLAY_BOX },
+      reason,
+      statusMessage:
+        'Detected facecam covered over 65% of the frame. Pick a corner preset or drag Box 1 manually if a corner webcam is present.',
+      badgeLabel: 'Full-frame camera · Select corner',
+    };
+  }
+
   const paddedFacecam = applyHeadroomPadding(clampedFacecam, facecamStyle);
   const clampedGameplay = clampBoxWithMins(
     raw?.gameplayBox,

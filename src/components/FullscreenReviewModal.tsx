@@ -339,7 +339,7 @@ export function FullscreenReviewModal({
           {/* Media Layer with Live Crop, Lumetri Grade & Motion */}
           <div
             data-testid="fullscreen-preview-media"
-            className="h-full w-full"
+            className="absolute inset-0 h-full w-full"
             style={{
               filter: lumetriFilter,
               opacity: motion.opacity / 100,

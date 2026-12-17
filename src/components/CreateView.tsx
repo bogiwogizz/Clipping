@@ -90,7 +90,10 @@ import {
   applyDetectedFacecamToConfig,
   type ValidatedFacecamDetection,
 } from '../utils/facecamDetector';
-import { createEnabledSplitScreenConfig } from '../utils/splitScreenEngine';
+import {
+  createEnabledSplitScreenConfig,
+  getSplitScreenSeamPercent,
+} from '../utils/splitScreenEngine';
 import { ManualTimingList } from './ManualTimingList';
 import { CaptionEngineSelector, WhisperProgressBar } from './CaptionEngineSelector';
 
@@ -562,22 +565,31 @@ export function CreateView({
           }
         }
 
-        const activeSplitConfig =
-          framingLayout === 'split-screen'
-            ? detectedWebcam?.applicable
-              ? applyDetectedFacecamToConfig(
-                  createEnabledSplitScreenConfig(),
-                  detectedWebcam
-                )
-              : createEnabledSplitScreenConfig()
+        const isSplitMode = framingLayout === 'split-screen';
+        const effectiveAspectRatio: AspectRatioMode = isSplitMode ? '9:16' : aspectRatio;
+        const activeSplitConfig = isSplitMode
+          ? detectedWebcam?.applicable
+            ? applyDetectedFacecamToConfig(
+                createEnabledSplitScreenConfig(),
+                detectedWebcam
+              )
+            : createEnabledSplitScreenConfig()
+          : undefined;
+        const fallbackReason =
+          isSplitMode && autoDetectWebcam && !detectedWebcam?.applicable
+            ? detectedWebcam?.statusMessage ||
+              'Auto-detect could not confirm a webcam corner — click a corner preset or drag Box 1.'
             : undefined;
+        const effectiveCaptionStyle: CaptionStyleId =
+          isSplitMode && detectedWebcam?.applicable ? 'streamer-seam-pop' : captionStyle;
+
         const clips = buildManualClipsFromRanges({
           project,
           timings: preValidated,
-          aspectRatio,
+          aspectRatio: effectiveAspectRatio,
           framingLayout,
           splitScreen: activeSplitConfig,
-          captionStyle,
+          captionStyle: effectiveCaptionStyle,
           editIntensity,
           autoCaptionsEnabled,
           autoSfxEnabled,
@@ -586,13 +598,17 @@ export function CreateView({
           thumbnailsByTimingId,
         }).map((clip) => ({
           ...applyEditingPresetToClip(clip, editingPresetId),
-          captionStyle,
+          captionStyle: effectiveCaptionStyle,
           editIntensity,
-          aspectRatio,
+          aspectRatio: effectiveAspectRatio,
           framingLayout,
           splitScreen: activeSplitConfig,
-          ...(captionStyle === 'streamer-seam-pop'
-            ? { captionPositionY: 50, captionWindowSize: 1 }
+          splitScreenFallbackReason: fallbackReason,
+          ...(effectiveCaptionStyle === 'streamer-seam-pop'
+            ? {
+                captionPositionY: getSplitScreenSeamPercent(activeSplitConfig),
+                captionWindowSize: 1,
+              }
             : {}),
         }));
 
@@ -776,37 +792,9 @@ export function CreateView({
             ? ''
             : 'Custom Transcript Clip Session');
 
-      let detectedWebcam: ValidatedFacecamDetection | null = null;
-      if (framingLayout === 'split-screen' && autoDetectWebcam) {
-        setProgressStage(
-          whisperFullWords
-            ? '3/3 Scanning source video for streamer webcam...'
-            : '2/3 Scanning source video for streamer webcam...'
-        );
-        try {
-          detectedWebcam = await detectFacecamLayoutWithAI({
-            youtubeVideoId:
-              ytPreview?.youtubeVideoId ||
-              (normalizedUrl ? extractYouTubeVideoId(normalizedUrl) || undefined : undefined),
-            sourceUrl: normalizedUrl || undefined,
-            fileName: selectedFile?.name,
-            fileSize: selectedFile?.size,
-            videoObjectUrl,
-            thumbnailUrl,
-            existingKeyframes: keyframes,
-          });
-        } catch {
-          // Graceful fallback to default split-screen coordinates if detection is unavailable
-          detectedWebcam = null;
-        }
-      }
-
-      const resolvedSplitScreen =
-        framingLayout === 'split-screen'
-          ? detectedWebcam?.applicable
-            ? applyDetectedFacecamToConfig(createEnabledSplitScreenConfig(), detectedWebcam)
-            : createEnabledSplitScreenConfig()
-          : undefined;
+      const isSplitMode = framingLayout === 'split-screen';
+      const effectiveAspectRatio: AspectRatioMode = isSplitMode ? '9:16' : aspectRatio;
+      const baseSplitScreen = isSplitMode ? createEnabledSplitScreenConfig() : undefined;
 
       const { project, clips } = await analyzeVideoWithAI({
         sourceTitle: resolvedTitle,
@@ -823,9 +811,9 @@ export function CreateView({
         maxDurationSec: 55,
         editIntensity,
         captionStyle,
-        aspectRatio,
+        aspectRatio: effectiveAspectRatio,
         framingLayout,
-        splitScreen: resolvedSplitScreen,
+        splitScreen: baseSplitScreen,
         editingPresetId,
         autoCaptionsEnabled,
         autoSfxEnabled,
@@ -835,31 +823,96 @@ export function CreateView({
         audioMimeType,
       });
 
-      const finalClips = whisperFullWords
-        ? clips.map((clip) => {
-            const sliced = normalizeClipWords(
+      // Run Facecam Auto-Detect ONCE per video AFTER clip timestamps are known so YouTube stream
+      // scanning targets the actual first clip window instead of intro title screens.
+      let detectedWebcam: ValidatedFacecamDetection | null = null;
+      if (isSplitMode && autoDetectWebcam && clips.length > 0) {
+        setAnalysisStep(3);
+        setProgressStage('3/3 Scanning clip video for streamer webcam...');
+        try {
+          const firstClip = clips[0];
+          detectedWebcam = await detectFacecamLayoutWithAI({
+            sourceVideoId: project.id,
+            projectId: project.id,
+            youtubeVideoId:
+              project.youtubeVideoId ||
+              ytPreview?.youtubeVideoId ||
+              (normalizedUrl ? extractYouTubeVideoId(normalizedUrl) || undefined : undefined),
+            sourceUrl: project.sourceUrl || normalizedUrl || undefined,
+            fileName: selectedFile?.name,
+            fileSize: selectedFile?.size,
+            videoObjectUrl,
+            thumbnailUrl: project.thumbnailUrl || thumbnailUrl,
+            startSec: firstClip.sourceStartSec,
+            endSec: firstClip.sourceEndSec,
+            existingKeyframes: keyframes,
+          });
+        } catch {
+          detectedWebcam = null;
+        }
+      }
+
+      const resolvedSplitScreen = isSplitMode
+        ? detectedWebcam?.applicable
+          ? applyDetectedFacecamToConfig(createEnabledSplitScreenConfig(), detectedWebcam)
+          : createEnabledSplitScreenConfig()
+        : undefined;
+      const splitFallbackReason =
+        isSplitMode && autoDetectWebcam && !detectedWebcam?.applicable
+          ? detectedWebcam?.statusMessage ||
+            'Auto-detect could not confirm a webcam corner — click a corner preset or drag Box 1.'
+          : undefined;
+      const seamPercent = resolvedSplitScreen
+        ? getSplitScreenSeamPercent(resolvedSplitScreen)
+        : 50;
+
+      const finalClips = clips.map((clip) => {
+        const sliced = whisperFullWords
+          ? normalizeClipWords(
               sliceNormalizedWordsForClip(
-                whisperFullWords!,
+                whisperFullWords,
                 clip.sourceStartSec,
                 clip.sourceEndSec,
                 `${clip.id}-wh`
               ),
               clip.durationSec
-            );
-            if (sliced.length === 0) return clip;
-            return {
-              ...clip,
-              words: sliced,
-              captionSource: 'whisper-local' as const,
-              whisperModelUsed: whisperModelSize,
-              captionSyncOffsetSec: 0,
-              soundEffects: buildAutomatedSoundEffects(sliced, clip.durationSec, {
-                intensity: clip.editIntensity,
-                enabled: clip.autoSfxEnabled !== false,
-              }),
-            };
-          })
-        : clips;
+            )
+          : [];
+        const withWhisper =
+          sliced.length > 0
+            ? {
+                ...clip,
+                words: sliced,
+                captionSource: 'whisper-local' as const,
+                whisperModelUsed: whisperModelSize,
+                captionSyncOffsetSec: 0,
+                soundEffects: buildAutomatedSoundEffects(sliced, clip.durationSec, {
+                  intensity: clip.editIntensity,
+                  enabled: clip.autoSfxEnabled !== false,
+                }),
+              }
+            : clip;
+
+        if (!isSplitMode) {
+          return withWhisper;
+        }
+
+        const shouldUseSeamCaptions = Boolean(detectedWebcam?.applicable);
+        return {
+          ...withWhisper,
+          framingLayout: 'split-screen' as const,
+          aspectRatio: '9:16' as const,
+          splitScreen: resolvedSplitScreen,
+          splitScreenFallbackReason: splitFallbackReason,
+          ...(shouldUseSeamCaptions || withWhisper.captionStyle === 'streamer-seam-pop'
+            ? {
+                captionStyle: 'streamer-seam-pop' as const,
+                captionPositionY: seamPercent,
+                captionWindowSize: 1,
+              }
+            : {}),
+        };
+      });
 
       if (!isMountedRef.current) {
         if (videoObjectUrl) {
@@ -970,6 +1023,60 @@ export function CreateView({
                 ? 'Choose exact start & end timestamps to cut your own clips'
                 : 'Let AI find high-retention highlights automatically'}
             </span>
+          </div>
+
+          {/* Prominent Output Layout Selector right above Generate */}
+          <div className="rounded-lg border border-[#EFECE7] bg-[#FAF9F7] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-[#141413]">Layout:</span>
+              <div
+                role="group"
+                aria-label="Output framing layout"
+                className="inline-flex rounded-lg bg-[#EAE6DE] p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={framingLayout !== 'split-screen'}
+                  onClick={() => setFramingLayout('speaker-track')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    framingLayout !== 'split-screen'
+                      ? 'bg-white text-[#141413] shadow-xs'
+                      : 'text-[#6B6862] hover:text-[#141413]'
+                  }`}
+                >
+                  Single Frame
+                </button>
+                <button
+                  type="button"
+                  data-testid="create-gaming-split-btn"
+                  aria-pressed={framingLayout === 'split-screen'}
+                  onClick={() => {
+                    setFramingLayout('split-screen');
+                    setAspectRatio('9:16');
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    framingLayout === 'split-screen'
+                      ? 'bg-[#141413] text-white shadow-xs'
+                      : 'text-[#6B6862] hover:text-[#141413]'
+                  }`}
+                >
+                  Gaming Split (Facecam Top + Gameplay Bottom)
+                </button>
+              </div>
+            </div>
+
+            {framingLayout === 'split-screen' && (
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-xs font-medium text-[#141413]">
+                <input
+                  type="checkbox"
+                  data-testid="create-auto-detect-webcam-checkbox"
+                  checked={autoDetectWebcam}
+                  onChange={(e) => setAutoDetectWebcam(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#EA580C] rounded"
+                />
+                <span>Auto-detect streamer webcam</span>
+              </label>
+            )}
           </div>
 
           <div className="space-y-3">
@@ -1302,9 +1409,9 @@ export function CreateView({
 
             <div>
               <span className="block text-xs font-medium text-[#6B6862] mb-1.5">
-                Framing &amp; layout
+                Aspect ratio
               </span>
-              <div className="space-y-1.5">
+              <div className="space-y-1">
                 <div
                   role="group"
                   aria-label="Framing ratio"
@@ -1331,51 +1438,10 @@ export function CreateView({
                     </button>
                   ))}
                 </div>
-                <div
-                  role="group"
-                  aria-label="Split-screen layout mode"
-                  className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.25fr)] rounded-lg bg-[#F4F2EE] p-0.5"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={framingLayout !== 'split-screen'}
-                    onClick={() => setFramingLayout('speaker-track')}
-                    className={`rounded-md px-1.5 py-1 text-[10.5px] font-medium transition-colors whitespace-nowrap ${
-                      framingLayout !== 'split-screen'
-                        ? 'bg-white text-[#141413] shadow-xs'
-                        : 'text-[#6B6862] hover:text-[#141413]'
-                    }`}
-                  >
-                    Single Frame
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="create-gaming-split-btn"
-                    aria-pressed={framingLayout === 'split-screen'}
-                    onClick={() => {
-                      setFramingLayout('split-screen');
-                      setAspectRatio('9:16');
-                    }}
-                    className={`rounded-md px-1.5 py-1 text-[10.5px] font-medium transition-colors whitespace-nowrap ${
-                      framingLayout === 'split-screen'
-                        ? 'bg-[#141413] text-white shadow-xs'
-                        : 'text-[#6B6862] hover:text-[#141413]'
-                    }`}
-                  >
-                    Gaming Split (50/50)
-                  </button>
-                </div>
                 {framingLayout === 'split-screen' && (
-                  <label className="flex items-center gap-1.5 pt-0.5 cursor-pointer text-[11px] font-medium text-[#141413]">
-                    <input
-                      type="checkbox"
-                      data-testid="create-auto-detect-webcam-checkbox"
-                      checked={autoDetectWebcam}
-                      onChange={(e) => setAutoDetectWebcam(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[#EA580C] rounded"
-                    />
-                    <span>Auto-detect streamer webcam</span>
-                  </label>
+                  <p className="text-[10.5px] font-medium text-[#EA580C]">
+                    9:16 vertical split-screen active
+                  </p>
                 )}
               </div>
             </div>

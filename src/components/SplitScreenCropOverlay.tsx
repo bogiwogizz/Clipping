@@ -118,6 +118,7 @@ export function SplitScreenCropOverlay({
   const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeCleanupRef = useRef<(() => void) | null>(null);
   const detectAbortRef = useRef<AbortController | null>(null);
+  const latestConfigRef = useRef<SplitScreenConfig | null>(null);
   const [activeBox, setActiveBox] = useState<BoxRole>('facecam');
   const [isDetecting, setIsDetecting] = useState(false);
   const [detectionResult, setDetectionResult] = useState<ValidatedFacecamDetection | null>(() => {
@@ -133,8 +134,13 @@ export function SplitScreenCropOverlay({
   });
   const [detectError, setDetectError] = useState<string | null>(null);
   const [appliedAllMessage, setAppliedAllMessage] = useState<string | null>(null);
+  const [ytSourceMode, setYtSourceMode] = useState<'live' | 'thumbnail'>(() =>
+    youtubeVideoId && !videoObjectUrl ? 'live' : 'thumbnail'
+  );
+  const ytCropStartSec = Math.max(0, Math.floor(sourceStartSec + Math.max(0, currentTime)));
 
   const config = normalizeSplitScreenConfig({ ...rawConfig, enabled: true });
+  latestConfigRef.current = config;
 
   useEffect(() => {
     return () => {
@@ -244,6 +250,11 @@ export function SplitScreenCropOverlay({
     setIsDetecting(true);
     setDetectError(null);
     setAppliedAllMessage(null);
+    console.info('[Cutline Split-Screen] Starting Auto-Detect Facecam scan...', {
+      projectId,
+      youtubeVideoId,
+      hasVideoObjectUrl: Boolean(videoObjectUrl),
+    });
 
     try {
       const result = await detectFacecamLayoutWithAI({
@@ -255,14 +266,25 @@ export function SplitScreenCropOverlay({
         thumbnailUrl,
         startSec: sourceStartSec,
         endSec: sourceEndSec ?? sourceStartSec + 30,
-        forceRefresh: Boolean(detectionResult),
+        forceRefresh: true,
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
 
+      console.info('[Cutline Split-Screen] Auto-Detect Facecam response:', {
+        applicable: result.applicable,
+        hasFacecam: result.hasFacecam,
+        facecamStyle: result.facecamStyle,
+        corner: result.corner,
+        confidence: result.confidence,
+        facecamBox: result.facecamBox,
+        gameplayBox: result.gameplayBox,
+      });
+
       setDetectionResult(result);
       if (result.applicable) {
-        onChange(applyDetectedFacecamToConfig(config, result));
+        const baseConfig = latestConfigRef.current ?? config;
+        onChange(applyDetectedFacecamToConfig(baseConfig, result));
       }
     } catch (err: unknown) {
       if (ctrl.signal.aborted) return;
@@ -270,6 +292,7 @@ export function SplitScreenCropOverlay({
         err instanceof Error
           ? err.message
           : 'Unable to scan this frame for a webcam. Pick a corner preset or drag Box 1 manually.';
+      console.error('[Cutline Split-Screen] Auto-Detect Facecam failed:', msg);
       setDetectError(msg);
     } finally {
       if (detectAbortRef.current === ctrl) {
@@ -407,6 +430,46 @@ export function SplitScreenCropOverlay({
         <div className="flex-1 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_270px] gap-6 items-start">
           {/* Left: Full 16:9 Dual-Box Interactive Source Frame + Controls */}
           <div className="space-y-4 min-w-0">
+            {youtubeVideoId && !videoObjectUrl && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[#6B6862]">
+                  Source crop backdrop
+                </span>
+                <div
+                  role="group"
+                  aria-label="YouTube crop backdrop mode"
+                  className="inline-flex rounded-lg bg-[#F4F2EE] p-0.5"
+                >
+                  <button
+                    type="button"
+                    data-testid="split-crop-source-mode-live"
+                    aria-pressed={ytSourceMode === 'live'}
+                    onClick={() => setYtSourceMode('live')}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      ytSourceMode === 'live'
+                        ? 'bg-white text-[#141413] shadow-xs'
+                        : 'text-[#6B6862] hover:text-[#141413]'
+                    }`}
+                  >
+                    Live Video Frame
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="split-crop-source-mode-thumb"
+                    aria-pressed={ytSourceMode === 'thumbnail'}
+                    onClick={() => setYtSourceMode('thumbnail')}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      ytSourceMode === 'thumbnail'
+                        ? 'bg-white text-[#141413] shadow-xs'
+                        : 'text-[#6B6862] hover:text-[#141413]'
+                    }`}
+                  >
+                    Thumbnail
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div
               ref={stageRef}
               data-testid="split-screen-source-canvas"
@@ -420,6 +483,22 @@ export function SplitScreenCropOverlay({
                   playsInline
                   className="pointer-events-none h-full w-full object-contain"
                 />
+              ) : youtubeVideoId && ytSourceMode === 'live' ? (
+                <>
+                  <img
+                    src={thumbnailUrl}
+                    alt={title}
+                    referrerPolicy="no-referrer"
+                    className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-50"
+                  />
+                  <iframe
+                    data-testid="split-crop-yt-live-iframe"
+                    title={`${title} live crop frame`}
+                    src={`https://www.youtube.com/embed/${youtubeVideoId}?start=${ytCropStartSec}&autoplay=1&controls=0&modestbranding=1&rel=0&playsinline=1&mute=1`}
+                    allow="autoplay; encrypted-media; picture-in-picture"
+                    className="pointer-events-none absolute inset-0 h-full w-full border-0"
+                  />
+                </>
               ) : (
                 <img
                   src={thumbnailUrl}
@@ -700,14 +779,15 @@ export function SplitScreenCropOverlay({
             >
               <SplitScreenPreview
                 config={config}
-                aspectRatio={aspectRatio}
+                aspectRatio="9:16"
                 videoObjectUrl={videoObjectUrl}
+                youtubeVideoId={youtubeVideoId}
                 thumbnailUrl={thumbnailUrl}
                 title={title}
                 isPlaying={false}
                 currentTime={currentTime}
                 sourceStartSec={sourceStartSec}
-                sourceEndSec={sourceStartSec + 30}
+                sourceEndSec={sourceEndSec ?? sourceStartSec + 30}
                 forceMuted={true}
               />
               {captionWords.length > 0 && (

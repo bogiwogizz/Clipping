@@ -123,6 +123,7 @@ import {
   SplitScreenCropOverlay,
   SplitScreenInspectorCard,
 } from './SplitScreenCropOverlay';
+import { StudioSplitQuickBar } from './StudioSplitQuickBar';
 import {
   CaptionPreviewOverlay,
   CaptionStyleCardPreview,
@@ -202,6 +203,7 @@ export function StudioView({
     () => (activeClip ? projects.find((p) => p.id === activeClip.projectId) ?? null : null),
     [projects, activeClip]
   );
+  const splitActive = activeClip ? isSplitScreenActive(activeClip) : false;
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('captions');
   const [isPlaying, setIsPlaying] = useState(false);
@@ -671,7 +673,7 @@ export function StudioView({
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, playbackRate, activeClip?.id, activeClip?.videoObjectUrl, activeClip?.youtubeVideoId, isFullscreen]);
+  }, [isPlaying, playbackRate, activeClip?.id, activeClip?.videoObjectUrl, activeClip?.youtubeVideoId, isFullscreen, splitActive]);
 
   // Sync HTML5 video play/pause, audio gain, mute, and initial clip start offset (tightened to 60ms tolerance)
   useEffect(() => {
@@ -724,6 +726,7 @@ export function StudioView({
   }, [
     isPlaying,
     isFullscreen,
+    splitActive,
     playbackRate,
     activeClip?.id,
     activeClip?.videoObjectUrl,
@@ -777,7 +780,6 @@ export function StudioView({
   const colorGrade: ColorGrade = activeClip.colorGrade ?? DEFAULT_COLOR_GRADE;
   const motion: MotionTransform = activeClip.motion ?? DEFAULT_MOTION_TRANSFORM;
   const normalizedCrop: CropRect = normalizeCropRect(activeClip.crop ?? DEFAULT_CROP_RECT);
-  const splitActive = isSplitScreenActive(activeClip);
   const splitConfig = resolveClipSplitScreenConfig(activeClip);
   const textOverlays = activeClip.textOverlays ?? [];
   const resolvedSelectedSegmentId =
@@ -1790,13 +1792,24 @@ export function StudioView({
     }
   };
 
-  const handleUpdateSplitScreen = (nextSplit: SplitScreenConfig) => {
+  const handleUpdateSplitScreen = (
+    nextSplit: SplitScreenConfig,
+    options?: { clearFallback?: boolean; snapSeamCaptions?: boolean }
+  ) => {
     onUpdateClip(activeClip.id, (c) => ({
       ...c,
       framingLayout: nextSplit.enabled ? 'split-screen' : 'speaker-track',
+      aspectRatio: nextSplit.enabled ? '9:16' : c.aspectRatio,
       splitScreen: nextSplit,
-      ...(nextSplit.enabled && c.captionStyle === 'streamer-seam-pop'
-        ? { captionPositionY: getSplitScreenSeamPercent(nextSplit), captionWindowSize: 1 }
+      splitScreenFallbackReason:
+        options?.clearFallback !== false ? undefined : c.splitScreenFallbackReason,
+      ...(nextSplit.enabled &&
+      (options?.snapSeamCaptions || c.captionStyle === 'streamer-seam-pop')
+        ? {
+            captionStyle: 'streamer-seam-pop',
+            captionPositionY: getSplitScreenSeamPercent(nextSplit),
+            captionWindowSize: 1,
+          }
         : {}),
     }));
   };
@@ -2267,7 +2280,7 @@ export function StudioView({
             {/* Video, YouTube Clip Embed, or Studio Frame Layer with Live Crop + Lumetri + Motion */}
             <div
               data-testid="studio-preview-media"
-              className="h-full w-full"
+              className="absolute inset-0 h-full w-full"
               style={{
                 filter: lumetriFilter,
                 opacity: motion.opacity / 100,
@@ -2281,7 +2294,7 @@ export function StudioView({
                     Video track V1 hidden
                   </span>
                 </div>
-              ) : splitActive ? (
+              ) : splitActive && !isFullscreen ? (
                 <SplitScreenPreview
                   config={splitConfig}
                   aspectRatio={activeClip.aspectRatio}
@@ -2554,6 +2567,17 @@ export function StudioView({
                 Done
               </button>
             </div>
+          )}
+
+          {/* Gaming Split-Screen Quick Bar (Auto-Detect, 4 Corners, Edit Crop Boxes & YouTube note) */}
+          {splitActive && !isFullscreen && (
+            <StudioSplitQuickBar
+              clip={activeClip}
+              project={activeProject}
+              config={splitConfig}
+              onApplySplitConfig={handleUpdateSplitScreen}
+              onOpenCropSetup={() => setIsSplitSetupOpen(true)}
+            />
           )}
 
           {/* Playback Controls Bar */}
@@ -4467,6 +4491,16 @@ export function StudioView({
                   <span className="font-medium text-[#16A34A]">None</span>
                 </div>
               </div>
+
+              {splitActive && activeClip.youtubeVideoId && !activeClip.videoObjectUrl && (
+                <p
+                  data-testid="export-youtube-split-note"
+                  className="rounded-lg border border-[#E6E3DD] bg-[#FAF9F7] px-3 py-2 text-[11px] leading-relaxed text-[#4B4945]"
+                >
+                  YouTube link active (live split-screen preview). To export a rendered MP4 file or
+                  use free local Browser Whisper, attach the downloaded MP4 file.
+                </p>
+              )}
 
               <div className="space-y-2 pt-0.5">
                 <button

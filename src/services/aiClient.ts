@@ -555,6 +555,12 @@ export async function detectFacecamLayoutWithAI(
     signal: req.signal,
   });
 
+  console.info('[Cutline AI] Calling /api/detect-facecam', {
+    clientFrameCount: frames.length,
+    youtubeVideoId: req.youtubeVideoId ?? null,
+    hasSourceUrl: Boolean(req.sourceUrl),
+  });
+
   const response = await fetch('/api/detect-facecam', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -574,6 +580,8 @@ export async function detectFacecamLayoutWithAI(
   >(response, 'Auto-detect facecam');
 
   const validated = sanitizeFacecamDetection(rawPayload);
-  setCachedFacecamDetection(cacheKey, validated);
+  if (validated.applicable) {
+    setCachedFacecamDetection(cacheKey, validated);
+  }
   return validated;
 }

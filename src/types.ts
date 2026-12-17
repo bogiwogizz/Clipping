@@ -214,6 +214,7 @@ export interface HighlightClip {
   motion?: MotionTransform;
   crop?: CropRect;
   splitScreen?: SplitScreenConfig;
+  splitScreenFallbackReason?: string;
   markers?: TimelineMarker[];
   textOverlays?: TextOverlay[];
   soundEffects?: SoundEffectCue[];

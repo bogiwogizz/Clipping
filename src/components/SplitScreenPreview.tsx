@@ -85,6 +85,13 @@ export function SplitScreenPreview({
   const internalPrimaryRef = useRef<HTMLVideoElement | null>(null);
   const resolvedPrimaryRef = primaryVideoRef ?? internalPrimaryRef;
   const secondaryVideoRef = useRef<HTMLVideoElement | null>(null);
+  const internalPrimaryYtRef = useRef<HTMLIFrameElement | null>(null);
+  const resolvedPrimaryYtRef = primaryYtIframeRef ?? internalPrimaryYtRef;
+  const secondaryYtIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const topYtLoadedRef = useRef<boolean>(false);
+  const bottomYtLoadedRef = useRef<boolean>(false);
+
+  const isYouTubeSplit = Boolean(youtubeVideoId && !videoObjectUrl);
 
   const [topSourceDims, setTopSourceDims] = useState<{ width: number; height: number }>({
     width: 1920,
@@ -94,6 +101,19 @@ export function SplitScreenPreview({
     width: 1920,
     height: 1080,
   });
+
+  // Always lock source aspect to 16:9 for YouTube so 4:3 thumbnails (480x360) never distort iframe geometry
+  useEffect(() => {
+    if (isYouTubeSplit) {
+      setTopSourceDims({ width: 1920, height: 1080 });
+      setBottomSourceDims({ width: 1920, height: 1080 });
+    }
+  }, [isYouTubeSplit, youtubeVideoId]);
+
+  useEffect(() => {
+    topYtLoadedRef.current = false;
+    bottomYtLoadedRef.current = false;
+  }, [youtubeVideoId, isPlaying, ytPlayStartSec]);
 
   const config = useMemo(() => normalizeSplitScreenConfig(rawConfig), [rawConfig]);
   const outputDims = useMemo(() => getOutputDimensionsForAspect(aspectRatio), [aspectRatio]);
@@ -260,6 +280,84 @@ export function SplitScreenPreview({
     }
   }, [resolvedPrimaryRef, primaryVideoRef, videoObjectUrl, currentTime, sourceStartSec, isPlaying]);
 
+  const sendYtCommand = (
+    iframe: HTMLIFrameElement | null,
+    isLoaded: boolean,
+    func: string,
+    args: unknown[] = []
+  ) => {
+    if (!isLoaded) return;
+    const win = iframe?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(
+        JSON.stringify({
+          event: 'command',
+          func,
+          args,
+        }),
+        'https://www.youtube.com'
+      );
+    } catch {
+      // Ignore transient origin mismatch while iframe redirects
+    }
+  };
+
+  const syncYoutubePanes = () => {
+    if (!isYouTubeSplit || !isPlaying) return;
+    if (topYtLoadedRef.current) {
+      const topWin = resolvedPrimaryYtRef.current;
+      sendYtCommand(topWin, true, 'playVideo');
+      if (audioMuted || forceMuted) {
+        sendYtCommand(topWin, true, 'mute');
+      } else {
+        sendYtCommand(topWin, true, 'unMute');
+        sendYtCommand(topWin, true, 'setVolume', [
+          Math.max(20, Math.min(100, Math.round(85 + audioGainDb * 2))),
+        ]);
+      }
+    }
+    if (bottomYtLoadedRef.current) {
+      const botWin = secondaryYtIframeRef.current;
+      sendYtCommand(botWin, true, 'mute');
+      sendYtCommand(botWin, true, 'playVideo');
+    }
+  };
+
+  // Sync mute/audio and play/pause commands across both loaded YouTube iframes when state changes
+  useEffect(() => {
+    if (!isYouTubeSplit) return;
+    if (!isPlaying) {
+      sendYtCommand(resolvedPrimaryYtRef.current, topYtLoadedRef.current, 'pauseVideo');
+      sendYtCommand(secondaryYtIframeRef.current, bottomYtLoadedRef.current, 'pauseVideo');
+      return;
+    }
+    syncYoutubePanes();
+  }, [isYouTubeSplit, isPlaying, audioMuted, forceMuted, audioGainDb]);
+
+  // Sync seek changes to secondary (bottom) YouTube iframe when currentTime jumps
+  const lastSyncedSeekRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!isYouTubeSplit || !isPlaying) return;
+    const absTarget =
+      (Number.isFinite(sourceStartSec) ? sourceStartSec : 0) +
+      (Number.isFinite(currentTime) ? currentTime : 0);
+    if (
+      lastSyncedSeekRef.current >= 0 &&
+      Math.abs(absTarget - lastSyncedSeekRef.current) > 1.35
+    ) {
+      sendYtCommand(resolvedPrimaryYtRef.current, topYtLoadedRef.current, 'seekTo', [
+        absTarget,
+        true,
+      ]);
+      sendYtCommand(secondaryYtIframeRef.current, bottomYtLoadedRef.current, 'seekTo', [
+        absTarget,
+        true,
+      ]);
+    }
+    lastSyncedSeekRef.current = absTarget;
+  }, [isYouTubeSplit, isPlaying, currentTime, sourceStartSec]);
+
   const topHeightPct = `${(topPlan.splitRatio * 100).toFixed(2)}%`;
   const bottomHeightPct = `${((1 - topPlan.splitRatio) * 100).toFixed(2)}%`;
   const origin =
@@ -280,8 +378,18 @@ export function SplitScreenPreview({
           muted={isTop ? Boolean(audioMuted || forceMuted) : true}
           onLoadedMetadata={(e) => {
             const vid = e.currentTarget;
+            if (!isTop) {
+              vid.muted = true;
+              vid.volume = 0;
+            }
             if (vid.videoWidth > 0 && vid.videoHeight > 0) {
               setDims({ width: vid.videoWidth, height: vid.videoHeight });
+            }
+          }}
+          onPlay={(e) => {
+            if (!isTop) {
+              e.currentTarget.muted = true;
+              e.currentTarget.volume = 0;
             }
           }}
           style={paneMediaStyle(frame, flipHorizontal)}
@@ -290,30 +398,51 @@ export function SplitScreenPreview({
     }
 
     if (youtubeVideoId && isPlaying) {
+      // Start BOTH YouTube iframes muted so browsers never block unmuted autoplay and freeze the top pane;
+      // top pane is unmuted cleanly via postMessage once playing if audio isn't muted.
       const ytUrl = `https://www.youtube.com/embed/${youtubeVideoId}?start=${ytPlayStartSec}&end=${Math.ceil(
         sourceEndSec
-      )}&autoplay=1&controls=0&modestbranding=1&rel=0&playsinline=1&enablejsapi=1&origin=${origin}&mute=${
-        isTop && !audioMuted && !forceMuted ? 0 : 1
-      }`;
+      )}&autoplay=1&controls=0&modestbranding=1&rel=0&playsinline=1&enablejsapi=1&origin=${origin}&mute=1`;
       return (
         <>
           <img
             src={thumbSrc}
             alt={isTop ? `${title} facecam` : `${title} gameplay`}
             referrerPolicy="no-referrer"
-            onLoad={(e) => {
-              const img = e.currentTarget;
-              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                setDims({ width: img.naturalWidth, height: img.naturalHeight });
-              }
-            }}
             style={paneMediaStyle(frame, flipHorizontal)}
           />
           <iframe
-            ref={isTop ? primaryYtIframeRef : undefined}
+            ref={isTop ? resolvedPrimaryYtRef : secondaryYtIframeRef}
             key={`split-yt-${pane}-${youtubeVideoId}-${ytPlayStartSec}`}
             title={isTop ? `${title} (Facecam)` : `${title} (Gameplay)`}
-            onLoad={isTop ? onPrimaryYtLoad : undefined}
+            onLoad={() => {
+              if (isTop) {
+                topYtLoadedRef.current = true;
+              } else {
+                bottomYtLoadedRef.current = true;
+              }
+              const iframe = isTop ? resolvedPrimaryYtRef.current : secondaryYtIframeRef.current;
+              const win = iframe?.contentWindow;
+              if (win) {
+                try {
+                  win.postMessage(
+                    JSON.stringify({ event: 'listening', id: isTop ? 1 : 2, channel: 'widget' }),
+                    'https://www.youtube.com'
+                  );
+                } catch {
+                  // Ignore if not yet youtube.com origin
+                }
+              }
+              if (isTop) {
+                onPrimaryYtLoad?.();
+                window.setTimeout(() => {
+                  syncYoutubePanes();
+                }, 260);
+              } else {
+                sendYtCommand(iframe, true, 'mute');
+                sendYtCommand(iframe, true, 'playVideo');
+              }
+            }}
             src={ytUrl}
             allow="autoplay; encrypted-media; picture-in-picture"
             className="pointer-events-none border-0"
@@ -329,6 +458,7 @@ export function SplitScreenPreview({
         alt={isTop ? `${title} facecam` : `${title} gameplay`}
         referrerPolicy="no-referrer"
         onLoad={(e) => {
+          if (isYouTubeSplit) return;
           const img = e.currentTarget;
           if (img.naturalWidth > 0 && img.naturalHeight > 0) {
             setDims({ width: img.naturalWidth, height: img.naturalHeight });
@@ -344,12 +474,12 @@ export function SplitScreenPreview({
       data-testid={testId}
       data-split-ratio={config.splitRatio.toFixed(2)}
       data-divider-style={config.dividerStyle}
-      className="relative h-full w-full overflow-hidden bg-black"
+      className="absolute inset-0 h-full w-full overflow-hidden bg-black"
     >
       {/* Top Pane: Streamer Facecam */}
       <div
         data-testid="split-pane-top"
-        className="relative w-full overflow-hidden bg-black"
+        className="absolute inset-x-0 top-0 overflow-hidden bg-black"
         style={{ height: topHeightPct }}
       >
         {renderPaneMedia('top', topPlan.top)}
@@ -358,8 +488,8 @@ export function SplitScreenPreview({
       {/* Bottom Pane: Gameplay */}
       <div
         data-testid="split-pane-bottom"
-        className="relative w-full overflow-hidden bg-black"
-        style={{ height: bottomHeightPct }}
+        className="absolute inset-x-0 overflow-hidden bg-black"
+        style={{ top: topHeightPct, height: bottomHeightPct }}
       >
         {renderPaneMedia('bottom', bottomPlan.bottom)}
       </div>

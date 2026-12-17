@@ -140,4 +140,58 @@ describe('facecamDetector sanitization & geometry', () => {
     assert.equal(cached?.fromCache, true);
     assert.equal(cached?.badgeLabel, 'Detected: Top-Left · 94%');
   });
+
+  it('auto-normalizes 0-100 and 0-1000 bounding boxes before clamping', () => {
+    const pctResult = sanitizeFacecamDetection({
+      hasFacecam: true,
+      confidence: 0.91,
+      facecamStyle: 'boxed',
+      corner: 'top-right',
+      facecamBox: { x: 72, y: 5, width: 24, height: 28 },
+      gameplayBox: { x: 4, y: 4, width: 64, height: 90 },
+      reason: '0-100 percentage box format',
+    });
+
+    assert.equal(pctResult.applicable, true);
+    assert.ok(pctResult.facecamBox.x >= 0.68 && pctResult.facecamBox.x <= 0.74);
+    assert.ok(pctResult.facecamBox.width >= 0.22 && pctResult.facecamBox.width <= 0.30);
+
+    const milliResult = sanitizeFacecamDetection({
+      hasFacecam: true,
+      confidence: 0.89,
+      facecamStyle: 'boxed',
+      corner: 'bottom-left',
+      facecamBox: [640, 20, 940, 280] as unknown as Partial<{
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+      }>,
+      gameplayBox: { x: 300, y: 50, width: 680, height: 880 },
+      reason: 'Gemini 0-1000 box_2d format',
+    });
+
+    assert.equal(milliResult.applicable, true);
+    assert.equal(milliResult.corner, 'bottom-left');
+    assert.ok(milliResult.facecamBox.x <= 0.04);
+    assert.ok(milliResult.facecamBox.y >= 0.58 && milliResult.facecamBox.y <= 0.66);
+    assert.ok(milliResult.gameplayBox.width >= 0.6);
+  });
+
+  it('rejects facecamBox covering more than 65% of the frame area', () => {
+    const oversized = sanitizeFacecamDetection({
+      hasFacecam: true,
+      confidence: 0.95,
+      facecamStyle: 'boxed',
+      corner: 'center',
+      facecamBox: { x: 0.05, y: 0.05, width: 0.9, height: 0.85 },
+      gameplayBox: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+      reason: 'Entire frame labeled as webcam',
+    });
+
+    assert.equal(oversized.applicable, false);
+    assert.equal(oversized.status, 'fullscreen-reaction');
+    assert.match(oversized.statusMessage, /65%/);
+  });
 });
+

@@ -6,6 +6,96 @@ export interface ExtractedVideoInfo {
   thumbnailUrl: string;
 }
 
+function waitForVideoLoadedData(video: HTMLVideoElement, timeoutMs = 4500): Promise<boolean> {
+  if (video.readyState >= 2) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('canplay', onReady);
+      video.removeEventListener('error', onErr);
+      resolve(ok);
+    };
+    const onReady = () => finish(video.readyState >= 2);
+    const onErr = () => finish(false);
+    const timer = window.setTimeout(() => finish(video.readyState >= 2), timeoutMs);
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('canplay', onReady);
+    video.addEventListener('error', onErr);
+  });
+}
+
+async function seekVideoAndWaitFrame(
+  video: HTMLVideoElement,
+  targetSec: number,
+  timeoutMs = 2000
+): Promise<boolean> {
+  const safeSec = Math.max(0.05, targetSec);
+  if (Math.abs(video.currentTime - safeSec) < 0.04 && video.readyState >= 2) {
+    return true;
+  }
+  const seekOk = await new Promise<boolean>((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onErr);
+      resolve(ok);
+    };
+    const onSeeked = () => finish(true);
+    const onErr = () => finish(false);
+    const timer = window.setTimeout(() => finish(video.readyState >= 2), timeoutMs);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('error', onErr);
+    try {
+      video.currentTime = safeSec;
+    } catch {
+      finish(false);
+    }
+  });
+  if (!seekOk) return false;
+  if (video.readyState < 2) {
+    await waitForVideoLoadedData(video, 1200);
+  }
+  await new Promise<void>((r) => requestAnimationFrame(() => r()));
+  return video.readyState >= 2;
+}
+
+function isCanvasFrameBlank(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): boolean {
+  try {
+    const safeW = Math.max(4, Math.floor(width));
+    const safeH = Math.max(4, Math.floor(height));
+    const data = ctx.getImageData(0, 0, safeW, safeH).data;
+    const cols = 16;
+    const rows = 12;
+    const stepX = Math.max(1, Math.floor(safeW / cols));
+    const stepY = Math.max(1, Math.floor(safeH / rows));
+    let nonBlackSamples = 0;
+
+    for (let y = Math.floor(stepY / 2); y < safeH; y += stepY) {
+      for (let x = Math.floor(stepX / 2); x < safeW; x += stepX) {
+        const idx = (y * safeW + x) * 4;
+        if (data[idx] > 8 || data[idx + 1] > 8 || data[idx + 2] > 8) {
+          nonBlackSamples += 1;
+          if (nonBlackSamples >= 4) return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function extractVideoKeyframes(
   file: File,
   maxFrames = 4
@@ -13,7 +103,7 @@ export async function extractVideoKeyframes(
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
     const video = document.createElement('video');
-    video.preload = 'metadata';
+    video.preload = 'auto';
     video.muted = true;
     video.playsInline = true;
     video.src = objectUrl;
@@ -37,7 +127,7 @@ export async function extractVideoKeyframes(
         keyframes: [],
         thumbnailUrl: '',
       });
-    }, 6000);
+    }, 7000);
 
     video.onerror = () => {
       window.clearTimeout(timeout);
@@ -51,6 +141,7 @@ export async function extractVideoKeyframes(
     };
 
     video.onloadedmetadata = async () => {
+      const hasData = await waitForVideoLoadedData(video, 4000);
       const durationSec = Number.isFinite(video.duration) && video.duration > 1 ? video.duration : 120;
       const width = video.videoWidth || 1280;
       const height = video.videoHeight || 720;
@@ -65,27 +156,15 @@ export async function extractVideoKeyframes(
       const keyframes: Array<{ timestampSec: number; dataUrl: string }> = [];
       const ratios = Array.from({ length: maxFrames }, (_, i) => (i + 1) / (maxFrames + 1));
 
-      if (ctx) {
+      if (ctx && hasData) {
         for (const ratio of ratios) {
           const timestampSec = Math.round(durationSec * ratio * 10) / 10;
           try {
-            const seekSucceeded = await new Promise<boolean>((seekResolve) => {
-              let done = false;
-              const cleanup = (ok: boolean) => {
-                if (done) return;
-                done = true;
-                window.clearTimeout(seekTimer);
-                video.removeEventListener('seeked', onSeeked);
-                video.removeEventListener('error', onSeekError);
-                seekResolve(ok);
-              };
-              const onSeeked = () => cleanup(true);
-              const onSeekError = () => cleanup(false);
-              const seekTimer = window.setTimeout(() => cleanup(false), 1500);
-              video.addEventListener('seeked', onSeeked);
-              video.addEventListener('error', onSeekError);
-              video.currentTime = Math.min(durationSec - 0.2, Math.max(0.1, timestampSec));
-            });
+            const seekSucceeded = await seekVideoAndWaitFrame(
+              video,
+              Math.min(durationSec - 0.2, Math.max(0.1, timestampSec)),
+              1800
+            );
             if (!seekSucceeded) continue;
             ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
             const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
@@ -166,7 +245,7 @@ async function grabFramesFromVideoSource(
     if (!src.startsWith('blob:') && !src.startsWith('data:')) {
       video.crossOrigin = 'anonymous';
     }
-    video.preload = 'metadata';
+    video.preload = 'auto';
     video.muted = true;
     video.playsInline = true;
     video.src = src;
@@ -182,10 +261,16 @@ async function grabFramesFromVideoSource(
       resolve(frames);
     };
 
-    const overallTimer = window.setTimeout(() => finish([]), 6000);
+    const overallTimer = window.setTimeout(() => finish([]), 8000);
     video.onerror = () => finish([]);
 
     video.onloadedmetadata = async () => {
+      const hasData = await waitForVideoLoadedData(video, 4500);
+      if (!hasData) {
+        finish([]);
+        return;
+      }
+
       const videoDuration =
         Number.isFinite(video.duration) && video.duration > 0.5 ? video.duration : 60;
       const start = Math.max(0, Number(options.startSec) || 0);
@@ -194,9 +279,13 @@ async function grabFramesFromVideoSource(
           ? Number(options.endSec)
           : videoDuration;
       const span = Math.max(1, Math.min(videoDuration - start, rawEnd - start));
-      const targets = [
+      const primaryTargets = [
         Math.min(videoDuration - 0.15, start + span * 0.25),
         Math.min(videoDuration - 0.15, start + span * 0.55),
+      ];
+      const fallbackTargets = [
+        Math.min(videoDuration - 0.15, start + span * 0.10),
+        Math.min(videoDuration - 0.15, start + span * 0.40),
       ];
 
       const vw = video.videoWidth || 1280;
@@ -206,40 +295,41 @@ async function grabFramesFromVideoSource(
       const canvas = document.createElement('canvas');
       canvas.width = targetW;
       canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) {
         finish([]);
         return;
       }
 
       const frames: VisionFrameSample[] = [];
-      for (const ts of targets) {
+      const captureAt = async (ts: number): Promise<boolean> => {
         try {
-          const seekOk = await new Promise<boolean>((seekResolve) => {
-            let done = false;
-            const cleanup = (ok: boolean) => {
-              if (done) return;
-              done = true;
-              window.clearTimeout(t);
-              video.removeEventListener('seeked', onSeeked);
-              video.removeEventListener('error', onErr);
-              seekResolve(ok);
-            };
-            const onSeeked = () => cleanup(true);
-            const onErr = () => cleanup(false);
-            const t = window.setTimeout(() => cleanup(false), 1800);
-            video.addEventListener('seeked', onSeeked);
-            video.addEventListener('error', onErr);
-            video.currentTime = Math.max(0.05, ts);
-          });
-          if (!seekOk) continue;
+          const seekOk = await seekVideoAndWaitFrame(video, ts, 2000);
+          if (!seekOk) return true;
           ctx.drawImage(video, 0, 0, targetW, targetH);
+          if (isCanvasFrameBlank(ctx, targetW, targetH)) {
+            return true;
+          }
           const dataUrl = canvas.toDataURL('image/jpeg', VISION_JPEG_QUALITY);
           frames.push({ timestampSec: Math.round(ts * 10) / 10, dataUrl });
+          return true;
         } catch {
           // Canvas SecurityError (tainted cross-origin media) or codec decode block
           finish([]);
-          return;
+          return false;
+        }
+      };
+
+      for (const ts of primaryTargets) {
+        const ok = await captureAt(ts);
+        if (!ok) return;
+      }
+
+      if (frames.length < 2) {
+        for (const ts of fallbackTargets) {
+          if (frames.length >= 2) break;
+          const ok = await captureAt(ts);
+          if (!ok) return;
         }
       }
 
@@ -330,6 +420,12 @@ export async function extractRepresentativeFramesForVision(params: {
     }
   }
 
+  // When a YouTube video has no local uploaded video file, return [] immediately
+  // so /api/detect-facecam scans the actual YouTube video stream rather than cover art thumbnails.
+  if (params.youtubeVideoId) {
+    return [];
+  }
+
   // 2. Reuse existing keyframes (downscaled to <= 640px JPEG) if available
   if (params.existingKeyframes && params.existingKeyframes.length > 0) {
     const picked =
@@ -354,18 +450,14 @@ export async function extractRepresentativeFramesForVision(params: {
   }
 
   // 3. Try local/same-origin thumbnail image downscale
-  if (
-    params.thumbnailUrl &&
-    !params.youtubeVideoId &&
-    isSameOriginOrInlineUrl(params.thumbnailUrl)
-  ) {
+  if (params.thumbnailUrl && isSameOriginOrInlineUrl(params.thumbnailUrl)) {
     const thumbFrame = await downscaleImageSourceToJpeg(params.thumbnailUrl);
     if (thumbFrame) {
       return [{ timestampSec: params.startSec ?? 0, dataUrl: thumbFrame }];
     }
   }
 
-  // 4. CORS-safe server fallback route (/api/fetch-frame) for YouTube, remote video, or cross-origin sources
+  // 4. CORS-safe server fallback route (/api/fetch-frame) for non-YouTube remote video sources
   const midTs =
     params.startSec !== undefined && params.endSec !== undefined && params.endSec > params.startSec
       ? Math.round(((params.startSec + params.endSec) / 2) * 10) / 10
